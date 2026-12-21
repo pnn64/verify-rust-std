@@ -1,0 +1,13 @@
+//@ pred ready<'r, T, A, V>(t: thread_id_t);
+unsafe fn route<'r, T, A, V>(p: *mut V, value: T, replacement: T) -> (T, T);
+/*@
+req thread_token(currentThread) &*& ready::<'r, T, A, V>(currentThread) &*&
+    *p |-> ?before &*& <V>.own(currentThread, before) &*&
+    <T>.own(currentThread, value) &*& <T>.own(currentThread, replacement);
+@*/
+/*@
+ens thread_token(currentThread) &*& *p |-> ?v &*& <V>.own(currentThread, v) &*&
+    <T>.own(currentThread, value) &*& <T>.own(currentThread, replacement) &*&
+    result.0 == value &*& result.1 == replacement;
+@*/
+//@ on_unwind_ens thread_token(currentThread) &*& *p |-> ?v &*& <V>.own(currentThread, v);

@@ -1,0 +1,14 @@
+//@ pred plain<'s, T, A, V>(t: thread_id_t, p: *V);
+unsafe fn perform<'s, T, A, V>(p: *mut V, value: T, replacement: T) -> (T, T);
+/*@
+req thread_token(currentThread) &*& [1/2]lifetime_token('s) &*&
+    lifetime_inclusion('s, lft_of_type::<A>()) == true &*&
+    plain::<'s, T, A, V>(currentThread, p) &*&
+    <T>.own(currentThread, value) &*& <T>.own(currentThread, replacement);
+@*/
+/*@
+ens thread_token(currentThread) &*& [1/2]lifetime_token('s) &*&
+    <T>.own(currentThread, value) &*& <T>.own(currentThread, replacement) &*&
+    result.0 == value &*& result.1 == replacement;
+@*/
+//@ on_unwind_ens thread_token(currentThread) &*& [1/2]lifetime_token('s);
