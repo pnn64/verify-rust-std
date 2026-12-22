@@ -65,6 +65,15 @@ needed by the caller locally and checks recovery on both exits.
 A [second client](#lending-from-an-ordinary-borrow-twice) lends the
 allocator token twice from an ordinary borrow in the same crate.
 
+Run `bash repros/paired_slot.sh` here for the
+[nested replacement proof](REPORT.md#reborrowing-the-slot-for-replacement).
+The public proof and exact caller use the same reversible conversion
+from a slot and a storage token to a mutable loan. The caller supplies
+that token only around `mem::replace`. It recovers the token before
+closing the push loan. This check avoids inferring a lifetime bound
+from a fractional borrow. The public receiver still needs backing
+for expiring storage of nonzero-sized elements.
+
 The [one-pass caller](REPORT.md#returning-the-ordinary-loan-in-one-pass)
 takes an ordinary borrowed vector through a transparent view. It returns
 the same view, the supplied value and `Some(replacement)`. The proof

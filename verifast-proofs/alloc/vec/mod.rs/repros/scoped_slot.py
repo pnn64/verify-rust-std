@@ -237,6 +237,18 @@ def mutate(case):
     return tree, "vec::" + fn
 
 
+def visit_counter(tree, log, vec, src):
+    def hits(file, body, marker, *counts):
+        source = vec if file == VEC else src
+        c.require(body.count(marker) == len(counts), "Review " + marker)
+        for found, count in zip(re.finditer(re.escape(marker), body), counts):
+            line = source.count("\n", 0, source.index(body) + found.start()) + 1
+            site = re.escape(f"{tree}/{file}({line},")
+            n = len(re.findall(site + r"[\d,-]+\): Executing statement", log))
+            c.require(n == count, f"Review {tree}/{file} line {line}, got {n} visits instead of {count}")
+    return hits
+
+
 def selected(tree, log, lifetime):
     mode = tree.split("_")[-1]
     partition.check_selection(log, mode)
@@ -266,15 +278,7 @@ def selected(tree, log, lifetime):
               and CALL in src, "Review push region")
     unwinds = int(mode == "unwind")
 
-    def hits(file, body, marker, *counts):
-        source = vec if file == VEC else src
-        c.require(body.count(marker) == len(counts), "Review " + marker)
-        for found, count in zip(re.finditer(re.escape(marker), body), counts):
-            line = source.count("\n", 0, source.index(body) + found.start()) + 1
-            site = re.escape(f"{tree}/{file}({line},")
-            n = len(re.findall(site + r"[\d,-]+\): Executing statement", log))
-            c.require(n == count, f"Review {tree}/{file} line {line}, got {n} visits instead of {count}")
-
+    hits = visit_counter(tree, log, vec, src)
     for fn, items in (
         ("narrow", ("open Frame();", "assert *x |-> v &*& Vec(t, v, id, p, cap, n)",
                     "foreach_append(xs, [later]);", "full_borrow_split(k, state, guard);", "start(k, k,")),
@@ -334,17 +338,17 @@ def selected(tree, log, lifetime):
     print("Checked both public prototypes and bodies, nine accessors and return of the ordinary loan in", tree)
 
 
-def verify(panic):
+def verify(panic, request, select):
     tree = "partition_" + panic
     shutil.copytree("partition", tree)
     if panic == "abort":
         c.abort_outcomes(tree, (VEC, 4), (RAW, 3), (CLIENT, 2))
     else:
         c.import_constant(tree)
-    lifetime = handoff.bind(tree, panic, (), REQUEST)
+    lifetime = handoff.bind(tree, panic, (), request)
     flags = c.ABORT if panic == "abort" else c.UNWIND
     log = c.run("VeriFast " + tree, [*frame.VF, *flags, "-verbose", "1", tree + "/lib.rs"])
-    selected(tree, log, lifetime)
+    select(tree, log, lifetime)
     print(log.strip().splitlines()[-1])
     return lifetime
 
@@ -381,7 +385,7 @@ def compare(panic):
     caller_regions.overlap(panic, CLIENT)
 
 
-def main():
+def run(*, vector, client, controls, mutate, request, select, compare, label):
     sys.stdout.reconfigure(line_buffering=True)
     start = time.monotonic()
     workers = int(os.environ.get("VF_VEC_JOBS", "2"))
@@ -397,8 +401,8 @@ def main():
         c.audit_assumptions("partition")
         print("Checking the original public push signature and ordinary caller in one pass without -allow_assume.")
         with ThreadPoolExecutor(workers) as pool:
-            abort = pool.submit(verify, "abort")
-            unwind = pool.submit(verify, "unwind")
+            abort = pool.submit(verify, "abort", request, select)
+            unwind = pool.submit(verify, "unwind", request, select)
             abort.result()
             cases = list(controls(unwind.result()))
             c.require(len(set(case[0] for case in cases)) == len(cases), "Duplicate control")
@@ -410,8 +414,13 @@ def main():
             for job in jobs:
                 job.result()
         os.chdir(c.HERE)
-    print(f"One-pass loan recovery passed, {len(cases)} VeriFast controls, four borrow errors and one negative refinement "
+    print(f"{label} passed, {len(cases)} VeriFast controls, four borrow errors and one negative refinement "
           f"in {time.monotonic()-start:.1f}s, maximum child RSS {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss} KiB")
+
+
+def main():
+    run(vector=vector, client=client, controls=controls, mutate=mutate, request=REQUEST,
+        select=selected, compare=compare, label="One-pass loan recovery")
 
 
 if __name__ == "__main__":

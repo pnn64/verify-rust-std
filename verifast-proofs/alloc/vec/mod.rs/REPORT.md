@@ -27,6 +27,10 @@ The integrated suite ran on 2026-12-20. The Vec suite ran again on
 The [one-pass ordinary caller](#returning-the-ordinary-loan-in-one-pass)
 ran on 2026-12-22 in Paris at commit
 `e7675c71520ffc8dbdbfb472ff7f9771470126ee`.
+The [nested replacement check](#reborrowing-the-slot-for-replacement)
+ran on 2026-12-22 in Paris on top of
+`9411a76b43386a12a30c86be9f80ef0de893c027`, with the new proof
+and shared runner changes in the working tree.
 The Linux proof workspace was exported from
 `a53917f2dabe292e2c7fa9d23e15ccdc423f163d` with the proof changes below.
 The shared checkout advanced to `11e06d763255a22680c944caceb2c2a4a95d9614`.
@@ -34,9 +38,11 @@ The [shared slot contract](#one-slot-contract-for-both-callers)
 run started on that revision. During its final negative tests the
 checkout advanced to `e7675c71520ffc8dbdbfb472ff7f9771470126ee`.
 That update changed no files under `library/alloc/` or `verifast-proofs/`.
-All three revisions have identical VeriFast scripts, workflow, challenge text
-and production modules used by these checks. All 212 files compared across
-the two workspaces matched after normalizing line endings. That comparison
+These first three revisions have identical VeriFast scripts, workflow,
+challenge text and production modules used by these checks. The first
+Phase 1 commit added the Vec proof and its integration. The comparison
+between the two workspaces covered 212 files before that commit and 215
+with the nested check. All matched after normalizing line endings. That comparison
 covered the Vec and RawVec modules, `vec/spec_extend_with.rs`, the
 LinkedList module and the proof trees excluding the guides and this
 report. Both snapshot checks also passed on the current checkout
@@ -83,6 +89,7 @@ predicates, borrower protocol and exact differences between verification inputs.
 | Unwind paths | **Machine-checked with qualifications**. Push restores the old vector after input cleanup. Pop restores the shortened vector and permits leaking the last item on the modeled unwind path. Both modes check the body of `len`. The main unwind runs reuse only a checked scalar contract. |
 | Refinement, byte identity, client proofs and negative tests | **Passed**. Six refinement checks cover both targets and the nine accessors. |
 | [Zero-sized prefix conversion](#zero-sized-prefix-conversion) | **Passed with explicit preconditions** in both modes. One matching target sample suffices for arbitrary zero-sized prefixes. An owned client constructs the destination header and handles equal-layout empty buffers of any stride. The automatic whole-buffer result needs additional header and length facts. |
+| [Nested replacement](#reborrowing-the-slot-for-replacement) | **Passed in both modes.** A shorter reborrow opens the inserted element for replacement and repays the exact storage fraction before the outer borrow ends. The public conversion works at the full receiver lifetime under the conditional backing interpretation. |
 | [One-pass ordinary caller](#returning-the-ordinary-loan-in-one-pass) | **Passed in both modes.** One verification pass checks both public methods and a safe caller that returns its original loan and both values. The exact caller and public prototype establish the same permission for the entire return lifetime. The worker uses only this permission and a fraction of that lifetime token to access the element. The public push prototype still needs conditional backing. |
 | [One slot contract](#one-slot-contract-for-both-callers) | **Passed in both modes.** The public prototype and the exact caller supply the same resources to push. Neither the prefix, the remaining spare slots nor the right to end the loan is available to the method. The public storage and variance conditions still apply. |
 | [Loan returned by push](#returning-the-loan-from-push) | **Passed in both modes.** Push itself produces the exclusive loan with a record of the input. The public prototype gives up the record to allow arbitrary changes. The exact caller opens the loan, replaces the input and recovers the header after the loan ends. Public storage and variance conditions still apply. |
@@ -363,6 +370,7 @@ wsl.exe -d Debian -- env VF_VEC_JOBS=8 bash verifast-proofs/alloc/vec/mod.rs/rep
 wsl.exe -d Debian -- env VF_VEC_JOBS=8 bash verifast-proofs/alloc/vec/mod.rs/repros/refs.sh
 wsl.exe -d Debian -- env VF_VEC_JOBS=8 bash verifast-proofs/alloc/vec/mod.rs/repros/frame.sh
 wsl.exe -d Debian -- env VF_VEC_JOBS=8 bash verifast-proofs/alloc/vec/mod.rs/repros/partition.sh
+wsl.exe -d Debian -- env TMPDIR=/var/tmp VF_VEC_JOBS=16 bash verifast-proofs/alloc/vec/mod.rs/repros/paired_slot.sh
 wsl.exe -d Debian -- env TMPDIR=/var/tmp VF_VEC_JOBS=16 bash verifast-proofs/alloc/vec/mod.rs/repros/scoped_slot.sh
 wsl.exe -d Debian -- env TMPDIR=/var/tmp VF_VEC_JOBS=16 bash verifast-proofs/alloc/vec/mod.rs/repros/segment.sh
 wsl.exe -d Debian -- env VF_VEC_JOBS=16 bash verifast-proofs/alloc/vec/mod.rs/repros/handoff.sh
@@ -2026,6 +2034,13 @@ structs still depends on sound treatment of those layouts.
     the existing `borrow`, `borrow_end`, typed storage and zero-sized
     cell rules. There is no separate adapter contract, new trusted
     lemma or additional assumption.
+
+19. **Nested replacement.** The [paired loan](#reborrowing-the-slot-for-replacement)
+    uses the existing `full_borrow_implies` and `full_borrow_split`
+    rules, storage access, token exchange and zero-sized cell conversion
+    from the [closed slot proof](#converting-a-closed-slot-loan).
+    The ordinary caller creates and ends both local lifetimes. No new
+    primitive, trusted lemma or caller interface was introduced.
 
 ## Checking the receiver lifetime
 
@@ -5354,6 +5369,112 @@ probes still failed at element size equality and identity of the
 length upcast. General covariance and Rust aliasing remain open.
 No production code or integrated CI step changed for this check.
 
+### Reborrowing the slot for replacement
+
+Run `bash repros/paired_slot.sh` here after setup. This supplemental
+[driver](repros/paired_slot.py) checks both production bodies and
+public prototypes, the nine accessors and the two safe Rust callers
+in a single positive VeriFast invocation per panic mode. It reuses
+the [one-pass caller](#returning-the-ordinary-loan-in-one-pass)
+and [closed slot conversion](repros/closed_slot.rs).
+
+**Why repeat this proof.** The earlier caller lent half its function
+token to the child and obtained a lifetime inclusion from the fractional
+borrow. That proof had to recover the fraction at the child's end.
+Here the caller returns the fraction while the child is still live.
+The driver checks that the generated Vec and client contain no
+`frac_borrow_lft_incl`, `full_borrow_into_frac` call or
+`full_borrow_at_lft_to_full_borrow`. The new proof does not need
+a fact saying that the child outlives or is outlived by storage.
+It still uses the function lifetime to access storage during each
+method and, when needed, to fund the short reborrow.
+
+**What push returns.** The [request](repros/paired_slot.rs) carries
+an arbitrary predicate `E`. Push can move the resource with the
+borrowed segment. It has no description of the resource from which
+to extract a storage permission. The segment still holds the header,
+zero or one slot and half the value record. The original lender keeps
+the initialized prefix and owners, the remaining spare slots and
+the permission to end the loan.
+
+* On success the method returns a closed exclusive loan of the marked
+  slot at `p + n` paired with `E`. The duration equals the elided
+  push region. The inverse takes the same resource and any later
+  owned element. It restores the segment with the increased length.
+* Rejection returns the unchanged request and original owned input.
+  A modeled push unwind also returns the request. After restoring
+  the split header the caller can cancel it. The exact caller has
+  incurred no storage debt in either case.
+
+**How the two callers use the loan.** The public prototype chooses
+`E` to be the storage support already in the receiver. It applies
+`activate_slot` directly for the receiver lifetime. The worker
+chooses `True`, which carries no permission. It obtains support
+only on success, after opening the returned slot. Both callers use
+the tracked branch of the same conversion. Its checked forward
+implication opens the typed cell and separates a receipt. The reverse
+implication must accept an arbitrary new owned element, restore the
+typed cell and recover the same fraction. The public prototype uses
+`forget` to hand out an ordinary `&mut T` and retain no access to the
+record. The exact caller retains half the record to check the value.
+
+| Worker step | Checked resource |
+| --- | --- |
+| Push | The lifetime `k0` intersects the incoming receiver with a fresh local lifetime. The public method gives the worker one exclusive loan for `k0`. |
+| Prepare replacement | Half the available `k0` fraction opens that loan. The other half combines with a second fresh lifetime to form `j`. The marked slot and support are borrowed together for `j`. |
+| Replace | The local name `'u` denotes `j` at the call. Half of the available `j` token opens the marked cell. Agreement of the two record halves identifies the displaced input. |
+| End the reborrow | The worker records the replacement, closes the cell, ends the second lifetime and recovers the paired resources. Repayment restores the whole function token before closing the original loan. |
+| Pop | Ending the first local lifetime restores the header and the exact replacement. Pop returns that value. The caller restores the original prefix, owners, buffer and length. Only the first spare slot may have changed. |
+
+Nonempty storage of nonzero-sized elements needs a storage fraction.
+If static backing is known, `fund` obtains it from a persistent
+static token. Otherwise it trades half the function token using the
+allocator invariant. There is no storage token to supply for zero-sized
+elements. The proof moves their empty byte representation to the
+static lifetime and back while maintaining the owner and record.
+The earlier qualification about a possible leak of the retired
+element on a modeled pop unwind remains.
+
+**Compiler and verifier checks.** An initial block expression failed
+because the pinned exporter inserted a ghost command after its tail
+expression. Moving the assignment to the output option inside the
+block fixed the compilation error. The printed worker MIR then
+matched the previous implementation in both modes. The [region
+checks](repros/caller_regions.py) require the replacement reborrow
+to be properly contained in the push reborrow and disjoint from pop.
+The pinned `mem::replace` contract uses the points-to permission.
+Its lifetime parameter alone does not enforce this relationship.
+The ghost proof and the compiler checks supply complementary evidence.
+
+The shared checkout run with 16 workers took **301.5 s**, with
+**557,092 KiB** maximum child RSS. VeriFast checked **1,130**
+statements in abort mode and **1,179** in unwind mode. Both snapshots
+matched the production sources byte for byte. Both refinements passed
+on the original declarations and the incompatible increment failed
+refinement.
+
+All 94 isolated VeriFast controls failed at the expected obligations,
+including the nine requested changes to executable code. Removing,
+duplicating or extracting the opaque resource failed. A second opening
+with a spare token lacked the full borrow. Recovering storage early or
+twice, forgetting to update the value, and substituting the outer
+lifetime for the reborrow also failed. Rustc rejected a simultaneous
+pop (E0499) and len (E0502) just before replacement in both panic
+modes.
+
+The shared runner changes reproduced the staged Vec, RawVec, client
+and crate root bytes for all six earlier segment and one-pass inputs.
+Their saved proof traces passed the updated checks. A separate audit
+rejected 248 missing proof events, 48 changed compiler borrow dumps
+and 14 changed drop instructions for the new proof.
+
+This result uses the fixed-parameter public harness and does not
+derive the backing of an arbitrary escaping reference from ordinary
+`&mut Vec<T, A>`. The ordinary main proof retains its one implied
+allocator premise. The supplemental verification runs without
+`-allow_assume`. The existing covariance, aliasing and implicit
+destructor limitations apply.
+
 ## Implementation log and review context
 
 1. Read the [rules](../../../../doc/src/general-rules.md), [challenge](../../../../doc/src/challenges/0023-vec-pt1.md),
@@ -5814,6 +5935,10 @@ No production code or integrated CI step changed for this check.
     used in the public proof. Proved typed access and release from the
     child token alone with the activated slot. Added competing accesses
     in rustc and VeriFast, including a second attempt with a live token.
+70. Paired the marked slot with an opaque resource, then checked the
+    shorter reborrow for replacement using the public conversion.
+    Verified recovery of the function token before the original loan
+    closes. Replayed the existing proof inputs after sharing the runner.
 
 ## Files and follow-up
 
@@ -5907,6 +6032,10 @@ No production code or integrated CI step changed for this check.
   two verification passes and suite orchestration in `handoff.py`.
   The refactor reproduced the earlier generated inputs and accepted
   the recorded traces for both proofs.
+  The nested check adds `repros/paired_slot.sh`, `paired_slot.py`
+  and `paired_slot.rs`. It shares the conversion from `closed_slot.rs`,
+  the result handoff from `segment.py`, the compiler checks in
+  `caller_regions.py` and the driver in `scoped_slot.py`.
   The one-pass check adds `scoped_slot.sh`, `scoped_slot.py`,
   `scoped_slot.rs` and `caller_regions.py` in `repros/`. The shared
   `partition.py` comparison accepts a drop check for this caller.

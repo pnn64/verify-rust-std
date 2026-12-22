@@ -66,17 +66,22 @@ def push(old):
     return change(new, "        // SAFETY: We just wrote", "        //@ " + handoff.GIVE + "\n        // SAFETY: We just wrote")
 
 
+def forget_rule():
+    forget = section((handoff.HERE / "handoff.rs").read_text(), "// An arbitrary Rust caller", "\n}")
+    forget = forget.replace("ghost_cell::<T>(key, ?value)", "ghost_cell::<option<T>>(key, some(?value))")
+    forget = forget.replace("ghost_cell::<T>(key, value)", "ghost_cell::<option<T>>(key, some(value))")
+    forget = forget.replace("ghost_cell_mutate(key, later)", "ghost_cell_mutate(key, some(later))")
+    forget = forget.replace("ghost_cell_leak::<T>(key)", "ghost_cell_leak::<option<T>>(key)")
+    return forget
+
+
 def vector(code):
     rules = (HERE / "segment.rs").read_text().split("/*@\n")[1].removesuffix("@*/\n")
     rules, narrow = rules.split("// Keep the prefix")
     code += "\n/*@\n// Keep the prefix" + narrow + "@*/\n"
     previous = (handoff.HERE / "handoff.rs").read_text()
     permit = section(previous, "pred permit<", ";\n")
-    forget = section(previous, "// An arbitrary Rust caller", "\n}")
-    forget = forget.replace("ghost_cell::<T>(key, ?value)", "ghost_cell::<option<T>>(key, some(?value))")
-    forget = forget.replace("ghost_cell::<T>(key, value)", "ghost_cell::<option<T>>(key, some(value))")
-    forget = forget.replace("ghost_cell_mutate(key, later)", "ghost_cell_mutate(key, some(later))")
-    forget = forget.replace("ghost_cell_leak::<T>(key)", "ghost_cell_leak::<option<T>>(key)")
+    forget = forget_rule()
     code = frame.span(code, "// This is the successful push proof", "lem Vec_send<T, A>",
                       permit + "\n" + rules + "\n" + forget + "\n\n")
     c.require(code.count("[1/2]ghost_cell(key, v);") == 2, "Review tracked borrow")

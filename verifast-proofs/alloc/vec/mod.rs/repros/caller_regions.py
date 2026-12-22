@@ -89,6 +89,8 @@ def check(worker, lender):
     for a, b in ((parent, first), (push[0], ret), (ret, ok), (ok, var), (var, access), (parent, last)):
         c.require(any(x == a and y == b for x, y, *_ in edges) and values[b] <= values[a],
                   "Missing region constraint " + a + " : " + b)
+    c.require(origins[access] in values[push[0]] and push[1] not in values[access]
+              and values[access] < values[first], "Replacement needs a nested reborrow of the inserted slot")
     c.require(write[1] in values[push[0]] and not values[first].intersection(values[last]),
               "Push must cover replacement and end before the pop reborrow")
 
@@ -112,11 +114,11 @@ def compare(panic):
     print("Checked the slot through replacement, disjoint pop and return of the parent", panic)
 
 
-def overlap(panic, client):
+def overlap(panic, client, *, replacement="core::mem::replace(slot, pending.take().unwrap())"):
     # The unmodified production modules and caller have just compiled.
     # Each control inserts exactly one competing access before replacement.
     args = c.ARGS if panic == "abort" else c.UNWIND_ARGS
-    original = "let original = core::mem::replace(slot, pending.take().unwrap());"
+    original = f"let original = {replacement};"
     for method, code, message in (
         ("pop", "E0499", "as mutable more than once at a time"),
         ("len", "E0502", "as immutable because it is also borrowed as mutable"),
