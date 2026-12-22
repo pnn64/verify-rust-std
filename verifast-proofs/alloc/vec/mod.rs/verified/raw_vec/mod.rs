@@ -44,13 +44,19 @@ enum AllocInit {
 
 type Cap = core::num::niche_types::UsizeNoHighBit;
 
+//@ fix Cap::new(n: usize) -> UsizeNoHighBit { UsizeNoHighBit::new(n) }
+
 // SAFETY: 0 *definitely* is less than isize::MAX.
 const ZERO_CAP: Cap = unsafe { Cap::new_unchecked(0) };
 
 /// `Cap(cap)`, except if `T` is a ZST then `Cap::ZERO`.
 ///
 /// # Safety: cap must be <= `isize::MAX`.
-const unsafe fn new_cap<T>(cap: usize) -> Cap {
+const unsafe fn new_cap<T>(cap: usize) -> Cap
+//@ req std::mem::size_of::<T>() == 0 || cap <= isize::MAX;
+//@ ens result == if std::mem::size_of::<T>() == 0 { Cap::new(0) } else { Cap::new(cap) };
+//@ on_unwind_ens false;
+{
     // SAFETY: Upheld by caller.
     if T::IS_ZST { ZERO_CAP } else { unsafe { Cap::new_unchecked(cap) } }
 }
@@ -109,6 +115,22 @@ unsafe impl<A: Allocator + Sync> Sync for RawVecInner<A> {}
 impl<A: Allocator + UnwindSafe> UnwindSafe for RawVecInner<A> {}
 
 /*@
+
+lem mul_zero(x: i32, y: i32)
+    req 0 <= x &*& 0 <= y;
+    ens (x * y == 0) == (x == 0 || y == 0);
+{
+    if x == 0 {
+        if y == 0 {
+        } else {
+        }
+    } else {
+        if y == 0 {
+        } else {
+            mul_mono_l(1, y, x);
+        }
+    }
+}
 
 fix logical_capacity(cap: UsizeNoHighBit, elem_size: usize) -> usize {
     if elem_size == 0 { usize::MAX } else { cap.as_inner() }
@@ -559,15 +581,45 @@ impl<T, A: Allocator> RawVec<T, A> {
     /// If the `ptr` and `capacity` come from a `RawVec` created via `alloc`, then this is
     /// guaranteed.
     #[inline]
-    pub(crate) const unsafe fn from_raw_parts_in(ptr: *mut T, capacity: usize, alloc: A) -> Self {
+    pub(crate) const unsafe fn from_raw_parts_in(ptr: *mut T, capacity: usize, alloc: A) -> Self
+    /*@
+    req Allocator(?t, alloc, ?alloc_id) &*&
+        ptr as usize != 0 &*&
+        ptr as usize % std::mem::align_of::<T>() == 0 &*&
+        if capacity * std::mem::size_of::<T>() == 0 {
+            true
+        } else {
+            Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(alloc_id, ptr as *u8, allocLayout)
+        };
+    @*/
+    //@ ens RawVec(t, result, alloc_id, ptr, ?capacity_) &*& capacity <= capacity_;
+    {
         // SAFETY: Precondition passed to the caller
         unsafe {
             let ptr = ptr.cast();
+            //@ std::alloc::Layout_inv(Layout::new::<T>());
+            /*@
+            if 1 <= std::mem::size_of::<T>() {
+                if capacity != 0 {
+                    mul_zero(capacity, std::mem::size_of::<T>());
+                    assert Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride));
+                    std::alloc::Layout_repeat_some(Layout::new::<T>(), capacity);
+                    div_rem_nonneg(isize::MAX, std::mem::align_of::<T>());
+                    mul_mono_l(1, std::mem::size_of::<T>(), capacity);
+                    mul_mono_l(std::mem::size_of::<T>(), stride, capacity);
+                    std::alloc::Layout_inv(allocLayout);
+                }
+            }
+            @*/
             let capacity = new_cap::<T>(capacity);
-            Self {
+            //@ close exists(Layout::new::<T>());
+            let r = Self {
                 inner: RawVecInner::from_raw_parts_in(ptr, capacity, alloc),
                 _marker: PhantomData,
-            }
+            };
+            //@ close RawVec(t, r, alloc_id, ptr, _);
+            r
         }
     }
 
@@ -578,12 +630,41 @@ impl<T, A: Allocator> RawVec<T, A> {
     /// See [`RawVec::from_raw_parts_in`].
     #[inline]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    pub(crate) const unsafe fn from_nonnull_in(ptr: NonNull<T>, capacity: usize, alloc: A) -> Self {
+    pub(crate) const unsafe fn from_nonnull_in(ptr: NonNull<T>, capacity: usize, alloc: A) -> Self
+    /*@
+    req Allocator(?t, alloc, ?alloc_id) &*&
+        ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 &*&
+        pointer_within_limits(ptr.as_ptr()) == true &*&
+        if capacity * std::mem::size_of::<T>() == 0 {
+            true
+        } else {
+            Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(alloc_id, ptr.as_ptr() as *u8, allocLayout)
+        };
+    @*/
+    //@ ens RawVec(t, result, alloc_id, ptr.as_ptr(), ?capacity_) &*& capacity <= capacity_;
+    {
         // SAFETY: Precondition passed to the caller
         unsafe {
             let ptr = ptr.cast();
+            //@ std::ptr::NonNull_Sized_as_ptr(ptr);
+            //@ std::alloc::Layout_inv(Layout::new::<T>());
+            /*@
+            if 1 <= std::mem::size_of::<T>() && capacity != 0 {
+                mul_zero(capacity, std::mem::size_of::<T>());
+                assert Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride));
+                std::alloc::Layout_repeat_some(Layout::new::<T>(), capacity);
+                std::alloc::Layout_inv(allocLayout);
+                div_rem_nonneg(isize::MAX, std::mem::align_of::<T>());
+                mul_mono_l(1, std::mem::size_of::<T>(), capacity);
+                mul_mono_l(std::mem::size_of::<T>(), stride, capacity);
+            }
+            @*/
             let capacity = new_cap::<T>(capacity);
-            Self { inner: RawVecInner::from_nonnull_in(ptr, capacity, alloc), _marker: PhantomData }
+            //@ close exists(Layout::new::<T>());
+            let r = Self { inner: RawVecInner::from_nonnull_in(ptr, capacity, alloc), _marker: PhantomData };
+            //@ close RawVec(t, r, alloc_id, _, _);
+            r
         }
     }
 
@@ -962,15 +1043,73 @@ impl<A: Allocator> RawVecInner<A> {
     }
 
     #[inline]
-    const unsafe fn from_raw_parts_in(ptr: *mut u8, cap: Cap, alloc: A) -> Self {
+    const unsafe fn from_raw_parts_in(ptr: *mut u8, cap: Cap, alloc: A) -> Self
+    /*@
+    req exists::<Layout>(?elem_layout) &*&
+        Allocator(?t, alloc, ?alloc_id) &*&
+        ptr as usize != 0 &*&
+        ptr as usize % elem_layout.align() == 0 &*&
+        if cap.as_inner() * elem_layout.size() == 0 {
+            true
+        } else {
+            elem_layout.repeat(cap.as_inner()) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(alloc_id, ptr, allocLayout)
+        };
+    @*/
+    //@ ens RawVecInner(t, result, elem_layout, alloc_id, ptr, logical_capacity(cap, elem_layout.size()));
+    {
         // SAFETY: Upheld by caller.
-        Self { ptr: unsafe { NonNull::new_unchecked(ptr) }, cap, alloc }
+        let r = Self { ptr: unsafe { NonNull::new_unchecked(ptr) }, cap, alloc };
+        //@ std::alloc::Layout_inv(elem_layout);
+        /*@
+        if cap.as_inner() * elem_layout.size() == 0 {
+            std::num::niche_types::UsizeNoHighBit_inv(cap);
+            mul_zero(cap.as_inner(), elem_layout.size());
+            if elem_layout.size() == 0 {
+                div_rem_nonneg_unique(elem_layout.size(), elem_layout.align(), 0, 0);
+                std::alloc::Layout_repeat_size_aligned_intro(elem_layout, logical_capacity(cap, elem_layout.size()));
+            } else {
+                std::alloc::Layout_repeat_0_intro(elem_layout);
+            }
+        }
+        @*/
+        //@ close RawVecInner(t, r, elem_layout, alloc_id, ptr, logical_capacity(cap, elem_layout.size()));
+        r
     }
 
     #[inline]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    const unsafe fn from_nonnull_in(ptr: NonNull<u8>, cap: Cap, alloc: A) -> Self {
-        Self { ptr, cap, alloc }
+    const unsafe fn from_nonnull_in(ptr: NonNull<u8>, cap: Cap, alloc: A) -> Self
+    /*@
+    req exists::<Layout>(?elem_layout) &*&
+        Allocator(?t, alloc, ?alloc_id) &*&
+        ptr.as_ptr() as usize % elem_layout.align() == 0 &*&
+        pointer_within_limits(ptr.as_ptr()) == true &*&
+        if cap.as_inner() * elem_layout.size() == 0 {
+            true
+        } else {
+            elem_layout.repeat(cap.as_inner()) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(alloc_id, ptr.as_ptr(), allocLayout)
+        };
+    @*/
+    //@ ens RawVecInner(t, result, elem_layout, alloc_id, ptr.as_ptr(), logical_capacity(cap, elem_layout.size()));
+    {
+        let r = Self { ptr, cap, alloc };
+        /*@
+        if cap.as_inner() * elem_layout.size() == 0 {
+            std::num::niche_types::UsizeNoHighBit_inv(cap);
+            std::alloc::Layout_inv(elem_layout);
+            mul_zero(cap.as_inner(), elem_layout.size());
+            if elem_layout.size() == 0 {
+                div_rem_nonneg_unique(elem_layout.size(), elem_layout.align(), 0, 0);
+                std::alloc::Layout_repeat_size_aligned_intro(elem_layout, usize::MAX);
+            } else {
+                std::alloc::Layout_repeat_0_intro(elem_layout);
+            }
+        }
+        @*/
+        //@ close RawVecInner(t, r, elem_layout, alloc_id, _, _);
+        r
     }
 
     #[inline]

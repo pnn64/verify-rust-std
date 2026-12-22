@@ -39,6 +39,29 @@ SELECTED = {
 }
 MODULES = ("vec/mod.rs", "raw_vec/mod.rs")
 BOUND = "assume(lifetime_inclusion('a, lft_of_type::<A>()));"
+# Further targets, adapted from the proofs in the release's Vec example. Only
+# the abort-mode fixed-parameter proof checks them for now. prepare() removes
+# their annotations from the staged sources of every other configuration.
+# Each entry is (type, method, whether the method is safe). Vec<T> is the
+# impl for the global allocator and raw_vec names a free function.
+PORTED = (
+    ("Vec<T>", "from_raw_parts", False),
+    ("Vec<T>", "from_parts", False),
+    ("Vec", "from_raw_parts_in", False),
+    ("Vec", "from_parts_in", False),
+    ("Vec", "set_len", False),
+    ("Vec", "truncate", True),
+    ("RawVec", "from_raw_parts_in", False),
+    ("RawVec", "from_nonnull_in", False),
+    ("RawVecInner", "from_raw_parts_in", False),
+    ("RawVecInner", "from_nonnull_in", False),
+    ("raw_vec", "new_cap", False),
+)
+PREFIX = {ty: prefix for ty, (prefix, _) in SELECTED.items()} | {"Vec<T>": "vec::Vec::<T>::", "raw_vec": "raw_vec::"}
+GHOST = re.compile(r"//@[^\n]*|/\*@.*?@\*/", re.S)
+# The ported Global constructors need this trusted fact about the crate's
+# own Global allocator. It mirrors the pinned std specification.
+AXIOM = "/*@\n// Global allocator axiom."
 
 
 def require(condition, message):
@@ -81,7 +104,10 @@ def prepare():
     # type-interpretation harness fixes the parameters of the exclusive loan.
     fixed_parameters("original", "fixed")
     fixed_parameters("verified", "proof")
-    audit_assumptions("proof", allow_bound=True)
+    # Later configurations start from the verified tree. Without annotations
+    # -skip_specless_fns skips the ported methods there.
+    strip_ported("verified")
+    audit_assumptions("proof", allow_bound=True, ported=True)
     project("original", "body_original", SELECTED)
     project("verified", "body_proof", SELECTED)
     for tree in ("body_original", "body_proof"):
@@ -95,6 +121,37 @@ def prepare():
     abort_outcomes("proof", ("vec/mod.rs", 4), ("raw_vec/mod.rs", 3), ("reborrow.rs", 1),
                    ("round_trip.rs", 1))
     abort_outcomes("body_proof", ("loans.rs", 3))
+
+
+def ported_methods(code, name):
+    # Methods at impl indentation and free functions, from the signature to the
+    # closing brace. A safety_proof block also closes there, followed by @*/.
+    head = r"^(    |)(?:pub(?:\([a-z]+\))? )?(?:const )?(?:unsafe )?fn " + re.escape(name) + r"\b"
+    return list(re.finditer(head + r".*?^\1}$(?!\n\1@)", code, re.M | re.S))
+
+
+def blank(match):
+    # Keep every line in place. Rustc names impls by their source location.
+    return "\n" * match[0].count("\n")
+
+
+def strip_ported(tree):
+    selected = {name for _, names in SELECTED.values() for name in names}
+    for path in MODULES:
+        file = Path(tree) / path
+        code = file.read_text()
+        names = {name for ty, name, _ in PORTED if ty.startswith("Vec") == (path == "vec/mod.rs")}
+        for name in sorted(names):
+            require(name not in selected, "A ported method is already selected: " + name)
+            found = ported_methods(code, name)
+            require(any(GHOST.search(m[0]) for m in found), f"Missing annotations of ported {name}")
+            for m in reversed(found):
+                code = code[:m.start()] + GHOST.sub(blank, m[0]) + code[m.end():]
+        if path == "vec/mod.rs":
+            start = code.index(AXIOM)
+            end = code.index("@*/\n", start) + 4
+            code = code[:start] + "\n" * code.count("\n", start, end) + code[end:]
+        file.write_text(code)
 
 
 def add_client_result(tree):
@@ -142,7 +199,7 @@ def fixed_parameters(source, destination, *, clients=True):
         out.write("\nmod clients;\n")
 
 
-def audit_assumptions(tree, *, allow_bound=False):
+def audit_assumptions(tree, *, allow_bound=False, ported=False):
     assumptions = []
     for path in Path(tree).rglob("*.rs"):
         for ghost in re.findall(r"//@(.*?$)|/\*@(.*?)@\*/", path.read_text(), re.M | re.S):
@@ -150,6 +207,12 @@ def audit_assumptions(tree, *, allow_bound=False):
                 if re.search(r"\bassume(?:_correct)?\b", line):
                     assumptions.append((str(path), line.strip()))
     expected = [(f"{tree}/vec/mod.rs", BOUND)] if allow_bound else []
+    if ported:
+        # Only the trusted Global allocator lemma, in its delimited block.
+        code = (Path(tree) / "vec/mod.rs").read_text()
+        block = code[code.index(AXIOM):code.index("@*/", code.index(AXIOM))]
+        require(block.count("assume(false);") == 1 and block.count("\nlem ") == 1, "Review the Global axiom")
+        expected.insert(0, (f"{tree}/vec/mod.rs", "assume(false);"))
     require(assumptions == expected, f"Review assumptions: {assumptions}")
     if allow_bound:
         code = (Path(tree) / "vec/mod.rs").read_text()
@@ -306,6 +369,12 @@ def verify(tree, flags, *, functional=False):
         for client in ("pop_client", "empty_storage"):
             check_body(log, "clients::" + client, safe=False)
             print("Checked client", client)
+        for ty, name, safe in PORTED:
+            check_body(log, PREFIX[ty] + name, safe=safe)
+        print("Checked ported bodies with panic=abort:", ", ".join(name for _, name, _ in PORTED))
+    else:
+        for ty, name, _ in PORTED:
+            require(f"Verifying function '{PREFIX[ty]}{name}'" not in log, f"Unexpected check of {name} in {tree}")
     print(log.strip().splitlines()[-1])
 
 
@@ -510,6 +579,12 @@ def refine(left, right, args):
                 require(f"Checking function body {fn}\n" in log, f"Missing refinement of {fn}")
     require(log.count("Entering inlined call of vec::" + MAXIMUM) == (2 if copies else 1),
             "Missing refinement of the slice limit helper")
+    if right == "proof":
+        # Ghost-only changes can leave the two compiled bodies identical.
+        for ty, name, _ in PORTED:
+            fn = PREFIX[ty] + name
+            require(f"Checking function body {fn}\n" in log or f"Function bodies for {fn} are identical\n" in log,
+                    f"Missing refinement of {fn}")
     print("Refinement checked both targets, the nine accessors and the inlined constant")
 
 
@@ -533,13 +608,31 @@ CASES = (
     (PUSH, "reference", "&mut *end", "&mut *self.as_mut_ptr()",
      "Cannot prove condition", "Result::Ok(ptr_add_"),
 )
+# The same form for the ported methods, all checked in the abort-mode proof.
+PORTED_CASES = (
+    ("from_parts_in", "from_parts_length", "len: length }", "len: capacity }",
+     "Cannot prove condition", "Cannot prove length0 = get_vec::Vec_len("),
+    ("from_raw_parts_in", "from_raw_parts_capacity", "RawVec::from_raw_parts_in(ptr, capacity, alloc)",
+     "RawVec::from_raw_parts_in(ptr, length, alloc)", "Cannot prove condition", "Cannot prove capacity <= capacity_."),
+    ("set_len", "set_len_store", "        self.len = new_len;\n", "",
+     "Cannot prove condition", "close Vec(t, self1, alloc_id, ptr, capacity, new_len)"),
+    ("truncate", "truncate_equal", "if len >= self.len {", "if len > self.len {",
+     "No matching heap chunks", "array_at_lft<T>(_, ptr_add_(ptr, len, T_typeid), (length0 - len), _)"),
+    ("truncate", "truncate_offset", ".add(len)", ".add(0)",
+     "No matching heap chunks", "array_at_lft<T>(_, strip_pointer_metadata(s)"),
+    ("truncate", "truncate_length", "            self.len = len;\n", "",
+     "Cannot prove condition", "close Vec(t, self2, alloc_id, ptr, capacity, len)"),
+)
 
 
 def mutate(source, label, method, old, new):
     shutil.copytree(source, label)
     path = Path(label) / "vec/mod.rs"
     text = path.read_text()
-    start = text.index("    pub fn " + method + ("(" if method == POP else "<'a>"))
+    if method in (POP, PUSH):
+        start = text.index("    pub fn " + method + ("(" if method == POP else "<'a>"))
+    else:
+        start, = (m.start() for m in ported_methods(text, method))
     end = text.index("\n    }\n\n    ///", start)
     require(text.count(old, start, end) == 1, f"Refresh mutant {label}")
     path.write_text(text[:start] + text[start:end].replace(old, new) + text[end:])
@@ -901,7 +994,7 @@ def negative(workers):
         def submit(fn, *cases):
             jobs.extend(pool.submit(fn, case) for case in cases)
 
-        submit(reject, *CASES)
+        submit(reject, *CASES, *PORTED_CASES)
         submit(reject_limit, POP, PUSH)
         jobs.extend(pool.submit(inlined.reject, run, case) for case in ("step", "comparison", "panic"))
         submit(reject_unwind, POP, PUSH)

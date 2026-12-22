@@ -120,10 +120,24 @@ use crate::collections::TryReserveError;
 use crate::raw_vec::RawVec;
 
 // Adapted from the VeriFast 26.10 Vec proof (see LICENSE-VeriFast).
-//@ use std::alloc::{alloc_id_t, Layout};
+//@ use std::alloc::{alloc_id_t, Allocator, Layout, alloc_block_in};
 //@ use raw_vec::RawVec;
 //@ use std::option::Option;
 //@ use std::result::Result;
+
+/*@
+// Global allocator axiom. The pinned std specification declares this
+// lemma for std::alloc::Global. This crate defines its own Global, so
+// the lemma is restated for it. Only from_raw_parts and from_parts use it.
+fix Global_alloc_id() -> alloc_id_t;
+
+lem produce_Allocator_Global(t: thread_id_t)
+    req true;
+    ens Allocator(t, alloc::Global {}, Global_alloc_id);
+{
+    assume(false);
+}
+@*/
 
 mod extract_if;
 
@@ -984,7 +998,21 @@ impl<T> Vec<T> {
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    pub const unsafe fn from_raw_parts(ptr: *mut T, length: usize, capacity: usize) -> Self {
+    pub const unsafe fn from_raw_parts(ptr: *mut T, length: usize, capacity: usize) -> Self
+    /*@
+    req ptr as usize != 0 &*&
+        ptr as usize % std::mem::align_of::<T>() == 0 &*&
+        length <= capacity &*&
+        if capacity * std::mem::size_of::<T>() == 0 {
+            true
+        } else {
+            Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(Global_alloc_id, ptr as *u8, allocLayout)
+        };
+    @*/
+    //@ ens Vec(currentThread, result, Global_alloc_id, ptr, ?capacity_, length) &*& capacity <= capacity_;
+    {
+        //@ produce_Allocator_Global(currentThread);
         // SAFETY: Upheld by caller.
         unsafe { Self::from_raw_parts_in(ptr, length, capacity, Global) }
     }
@@ -1064,7 +1092,20 @@ impl<T> Vec<T> {
     #[inline]
     #[stable(feature = "box_vec_non_null", since = "1.99.0")]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    pub const unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Self {
+    pub const unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Self
+    /*@
+    req ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 &*&
+        length <= capacity &*&
+        if capacity * std::mem::size_of::<T>() == 0 {
+            true
+        } else {
+            Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(Global_alloc_id, ptr.as_ptr() as *u8, allocLayout)
+        };
+    @*/
+    //@ ens Vec(currentThread, result, Global_alloc_id, ptr.as_ptr(), ?capacity_, length) &*& capacity <= capacity_;
+    {
+        //@ produce_Allocator_Global(currentThread);
         // SAFETY: Upheld by caller.
         unsafe { Self::from_parts_in(ptr, length, capacity, Global) }
     }
@@ -1501,14 +1542,40 @@ impl<T, A: Allocator> Vec<T, A> {
         length: usize,
         capacity: usize,
         alloc: A,
-    ) -> Self {
-        ub_checks::assert_unsafe_precondition!(
-            check_library_ub,
-            "Vec::from_raw_parts_in requires that length <= capacity",
-            (length: usize = length, capacity: usize = capacity) => length <= capacity
-        );
+    ) -> Self
+    /*@
+    req Allocator(?t, alloc, ?alloc_id) &*&
+        ptr as usize != 0 &*&
+        ptr as usize % std::mem::align_of::<T>() == 0 &*&
+        length <= capacity &*&
+        if capacity * std::mem::size_of::<T>() == 0 {
+            true
+        } else {
+            Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(alloc_id, ptr as *u8, allocLayout)
+        };
+    @*/
+    //@ ens Vec(t, result, alloc_id, ptr, ?capacity_, length) &*& capacity <= capacity_;
+    {
+        const fn precondition_check(length: usize, capacity: usize) {
+            if !(length <= capacity) {
+                let msg = concat!("unsafe precondition(s) violated: ", "Vec::from_raw_parts_in requires that length <= capacity",
+                    "\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.");
+                ::core::panicking::panic_nounwind_fmt(::core::fmt::Arguments::from_str(msg), false);
+            }
+        }
+        if ::core::ub_checks::check_library_ub() { //~allow_dead_code
+            precondition_check(length, capacity); //~allow_dead_code
+        }
+        //ub_checks::assert_unsafe_precondition!(
+        //    check_library_ub,
+        //    "Vec::from_raw_parts_in requires that length <= capacity",
+        //    (length: usize = length, capacity: usize = capacity) => length <= capacity //~allow_dead_code
+        //);
         // SAFETY: Upheld by caller.
-        unsafe { Vec { buf: RawVec::from_raw_parts_in(ptr, capacity, alloc), len: length } }
+        let r = unsafe { Vec { buf: RawVec::from_raw_parts_in(ptr, capacity, alloc), len: length } };
+        //@ close Vec(t, r, alloc_id, ptr, _, length);
+        r
     }
 
     #[doc(alias = "from_non_null_parts_in")]
@@ -1593,14 +1660,39 @@ impl<T, A: Allocator> Vec<T, A> {
         length: usize,
         capacity: usize,
         alloc: A,
-    ) -> Self {
-        ub_checks::assert_unsafe_precondition!(
-            check_library_ub,
-            "Vec::from_parts_in requires that length <= capacity",
-            (length: usize = length, capacity: usize = capacity) => length <= capacity
-        );
+    ) -> Self
+    /*@
+    req Allocator(?t, alloc, ?alloc_id) &*&
+        ptr.as_ptr() as usize % std::mem::align_of::<T>() == 0 &*&
+        length <= capacity &*&
+        if capacity * std::mem::size_of::<T>() == 0 {
+            true
+        } else {
+            Layout::new::<T>().repeat(capacity) == some(pair(?allocLayout, ?stride)) &*&
+            alloc_block_in(alloc_id, ptr.as_ptr() as *u8, allocLayout)
+        };
+    @*/
+    //@ ens Vec(t, result, alloc_id, ptr.as_ptr(), ?capacity_, length) &*& capacity <= capacity_;
+    {
+        const fn precondition_check(length: usize, capacity: usize) {
+            if !(length <= capacity) {
+                let msg = concat!("unsafe precondition(s) violated: ", "Vec::from_parts_in requires that length <= capacity",
+                    "\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.");
+                ::core::panicking::panic_nounwind_fmt(::core::fmt::Arguments::from_str(msg), false);
+            }
+        }
+        if ::core::ub_checks::check_library_ub() { //~allow_dead_code
+            precondition_check(length, capacity); //~allow_dead_code
+        }
+        //ub_checks::assert_unsafe_precondition!(
+        //    check_library_ub,
+        //    "Vec::from_parts_in requires that length <= capacity",
+        //    (length: usize = length, capacity: usize = capacity) => length <= capacity
+        //);
         // SAFETY: Upheld by caller.
-        unsafe { Vec { buf: RawVec::from_nonnull_in(ptr, capacity, alloc), len: length } }
+        let r = unsafe { Vec { buf: RawVec::from_nonnull_in(ptr, capacity, alloc), len: length } };
+        //@ close Vec(t, r, alloc_id, ptr.as_ptr(), _, length);
+        r
     }
 
     /// Decomposes a `Vec<T>` into its raw components: `(pointer, length, capacity, allocator)`.
@@ -2123,7 +2215,37 @@ impl<T, A: Allocator> Vec<T, A> {
     /// [`clear`]: Vec::clear
     /// [`drain`]: Vec::drain
     #[stable(feature = "rust1", since = "1.0.0")]
-    pub fn truncate(&mut self, len: usize) {
+    pub fn truncate(&mut self, len: usize)
+    /*@
+    req thread_token(?t) &*& t == currentThread &*&
+        *self |-> ?self0 &*& Vec(t, self0, ?alloc_id, ?ptr, ?capacity, ?length) &*&
+        if len >= length {
+            ens thread_token(t) &*& *self |-> self0 &*& Vec(t, self0, alloc_id, ptr, capacity, length)
+        } else {
+            array_at_lft(alloc_id.lft, ptr + len, length - len, ?vs) &*& foreach(vs, own(t)) &*&
+            ens thread_token(t) &*& *self |-> ?self1 &*& Vec(t, self1, alloc_id, ptr, capacity, len) &*&
+                array_at_lft_(alloc_id.lft, ptr + len, length - len, _)
+        };
+    @*/
+    //@ ens true;
+    /*@
+    safety_proof {
+        open <Vec<T, A>>.own(_t, ?self0);
+        assert Vec(_t, self0, ?alloc_id, ?ptr, ?capacity, ?length);
+        if len < length {
+            array_at_lft_split(ptr, len);
+            assert foreach(?vs, _);
+            foreach_split(vs, own(_t), len);
+        }
+        call();
+        if len < length {
+            array_at_lft__join(ptr + len);
+        }
+        assert Vec(_, ?self1, _, _, _, _);
+        close <Vec<T, A>>.own(_t, self1);
+    }
+    @*/
+    {
         // SAFETY: `BufWriter::flush_buf` assumes that this will not
         // de-initialize any elements of the spare capacity.
 
@@ -2135,13 +2257,37 @@ impl<T, A: Allocator> Vec<T, A> {
         //   such that no value will be dropped twice in case `drop_in_place`
         //   were to panic once (if it panics twice, the program aborts).
         unsafe {
+            //@ open Vec(t, self0, alloc_id, ptr, capacity, length);
+            //@ close Vec(t, self0, alloc_id, ptr, capacity, length);
             if len >= self.len {
                 return;
             }
+            //@ assert array_at_lft(_, ptr + len, length - len, ?vs);
+            //@ Vec_inv2();
             let remaining_len = self.len - len;
+            //@ open Vec(t, self0, alloc_id, ptr, capacity, length);
+            //@ open raw_vec::RawVec(t, self0.buf, alloc_id, ptr, capacity);
+            //@ open raw_vec::RawVecInner(t, self0.buf.inner, _, _, _, _);
+            //@ close raw_vec::RawVecInner(t, self0.buf.inner, Layout::new::<T>(), alloc_id, ptr as *u8, capacity);
+            //@ close raw_vec::RawVec(t, self0.buf, alloc_id, ptr, capacity);
+            //@ close Vec(t, self0, alloc_id, ptr, capacity, length);
+            //@ if std::mem::size_of::<T>() == 0 { } else { }
             let s = self.as_mut_ptr().add(len).cast_slice(remaining_len);
+            //@ open_points_to(self);
             self.len = len;
+            //@ let self2 = *self;
+            //@ close_points_to(self);
+            //@ open Vec(t, ?self1, alloc_id, ptr, capacity, length);
+            //@ close Vec(t, self2, alloc_id, ptr, capacity, len);
+            //@ close_points_to_slice_at_lft(s);
+            //@ lifetime_inclusion_trans(func_lft, lft_of_type::<A>(), alloc_id.lft);
+            //@ let q = lifetime_token_trade(func_lft, 1/2, alloc_id.lft);
+            //@ open_points_to_at_lft(s, q);
+            //@ close <[T]>.own(t, slice_of_elems(vs));
             ptr::drop_in_place(s);
+            //@ close_points_to_at_lft_(s);
+            //@ lifetime_token_trade_back(q, alloc_id.lft);
+            //@ open_points_to_slice_at_lft_(s);
         }
     }
 
@@ -2606,14 +2752,27 @@ impl<T, A: Allocator> Vec<T, A> {
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    pub const unsafe fn set_len(&mut self, new_len: usize) {
-        ub_checks::assert_unsafe_precondition!(
-            check_library_ub,
-            "Vec::set_len requires that new_len <= capacity()",
-            (new_len: usize = new_len, capacity: usize = self.capacity()) => new_len <= capacity
-        );
+    pub const unsafe fn set_len(&mut self, new_len: usize)
+    //@ req *self |-> ?self0 &*& Vec(?t, self0, ?alloc_id, ?ptr, ?capacity, ?length) &*& new_len <= capacity;
+    //@ ens *self |-> ?self1 &*& Vec(t, self1, alloc_id, ptr, capacity, new_len);
+    {
+        const fn precondition_check(new_len: usize, capacity: usize) {
+            if !(new_len <= capacity) {
+                let msg = concat!("unsafe precondition(s) violated: ", "Vec::set_len requires that new_len <= capacity()",
+                    "\n\nThis indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.");
+                ::core::panicking::panic_nounwind_fmt(::core::fmt::Arguments::from_str(msg), false);
+            }
+        }
+        if ::core::ub_checks::check_library_ub() { //~allow_dead_code
+            precondition_check(new_len, self.capacity()); //~allow_dead_code
+        }
 
+        //@ open_points_to(self);
         self.len = new_len;
+        //@ open Vec(t, self0, alloc_id, ptr, capacity, length);
+        //@ let self1 = *self;
+        //@ close Vec(t, self1, alloc_id, ptr, capacity, new_len);
+        //@ close_points_to(self);
     }
 
     /// Removes an element from the vector and returns it.
