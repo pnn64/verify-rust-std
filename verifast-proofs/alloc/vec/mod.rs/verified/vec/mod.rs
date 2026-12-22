@@ -819,6 +819,56 @@ lem init_ref_Vec<T, A>(p: *Vec<T, A>)
 
 @*/
 
+/*@
+// Ported insert helper. Like lend_slot, but the lent slot may sit before
+// shifted elements. Only the abort-mode proof keeps it (see PORTED_GHOST in
+// check.py).
+lem lend_slot_at<T, A>(k: lifetime_t, t: thread_id_t, x: *Vec<T, A>, aid: std::alloc::alloc_id_t, base: *T, index: usize, len: usize)
+    nonghost_callers_only
+    req index <= len &*& (std::mem::size_of::<T>() == 0 || lifetime_inclusion(k, aid.lft)) == true &*&
+        close_full_borrow_token_strong_(k, Vec_full_borrow_content::<T, A>(t, x), ?q) &*&
+        *x |-> ?v1 &*& Vec(t, v1, aid, base, ?capacity, len + 1) &*&
+        array_at_lft(aid.lft, base, index, ?before) &*& foreach(before, own(t)) &*&
+        array_at_lft(aid.lft, base + (index + 1), len - index, ?after) &*& foreach(after, own(t)) &*&
+        array_at_lft_(aid.lft, base + (len + 1), capacity - (len + 1), _) &*&
+        points_to_at_lft(aid.lft, base + index, ?value) &*& <T>.own(t, value);
+    ens [q]lifetime_token(k) &*& full_borrow(k, <T>.full_borrow_content(t, base + index));
+{
+    Vec_inv();
+    let slot = base + index;
+    close full_borrow_content_at_lft::<T>(aid.lft, t, slot)();
+    {
+        pred Rest() =
+            *x |-> v1 &*& Vec(t, v1, aid, base, capacity, len + 1) &*&
+            array_at_lft(aid.lft, base, index, before) &*& foreach(before, own(t)) &*&
+            array_at_lft(aid.lft, slot + 1, len - index, after) &*& foreach(after, own(t)) &*&
+            array_at_lft_(aid.lft, base + (len + 1), capacity - (len + 1), _);
+        close Rest();
+        produce_lem_ptr_chunk restore_full_borrow_(Rest, full_borrow_content_at_lft(aid.lft, t, slot), Vec_full_borrow_content::<T, A>(t, x))() {
+            open Rest();
+            open full_borrow_content_at_lft::<T>(aid.lft, t, slot)();
+            assert points_to_at_lft(aid.lft, slot, ?replacement);
+            close array_at_lft(aid.lft, slot, len - index + 1, cons(replacement, after));
+            array_at_lft_join(base);
+            close own::<T>(t)(replacement);
+            close foreach(cons(replacement, after), own(t));
+            foreach_append(before, cons(replacement, after));
+            close <Vec<T, A>>.own(t, v1);
+            open_points_to(x);
+            close_points_to(&(*x).buf);
+            close Vec_full_borrow_content::<T, A>(t, x)();
+        } {
+            close_full_borrow_strong_();
+        }
+    }
+    if std::mem::size_of::<T>() == 0 {
+        lend_zst(k, aid.lft, t, slot);
+    } else {
+        full_borrow_at_lft_to_full_borrow(k, aid.lft, t, slot);
+    }
+}
+@*/
+
 ////////////////////////////////////////////////////////////////////////////////
 // Inherent methods
 ////////////////////////////////////////////////////////////////////////////////
@@ -1358,8 +1408,24 @@ const impl<T, A: [const] Allocator + [const] Destruct> Vec<T, A> {
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_confusables("push_back", "put", "append")]
-    pub fn push(&mut self, value: T) {
+    pub fn push(&mut self, value: T)
+    //@ req thread_token(currentThread) &*& *self |-> ?v &*& <Vec<T, A>>.own(currentThread, v) &*& <T>.own(currentThread, value);
+    //@ ens thread_token(currentThread) &*& *self |-> ?w &*& <Vec<T, A>>.own(currentThread, w);
+    {
+        //@ open <Vec<T, A>>.own(currentThread, v);
+        //@ assert Vec(currentThread, v, ?id, ?p, ?cap, ?n) &*& array_at_lft(id.lft, p, n, ?xs);
         let _ = self.push_mut(value);
+        //@ assert *self |-> ?w &*& Vec(currentThread, w, id, ?p1, ?cap1, n + 1);
+        //@ let slot = p1 + n;
+        //@ assert points_to_at_lft(id.lft, slot, ?x);
+        //@ close array_at_lft(id.lft, slot + 1, 0, nil);
+        //@ close array_at_lft(id.lft, slot, 1, [x]);
+        //@ array_at_lft_join(p1);
+        //@ close own::<T>(currentThread)(x);
+        //@ close foreach::<T>(nil, own(currentThread));
+        //@ close foreach([x], own(currentThread));
+        //@ foreach_append(xs, [x]);
+        //@ close <Vec<T, A>>.own(currentThread, w);
     }
 
     /// Appends an element to the back of a collection, returning a reference to it.
@@ -1390,19 +1456,124 @@ const impl<T, A: [const] Allocator + [const] Destruct> Vec<T, A> {
     #[inline]
     #[stable(feature = "push_mut", since = "1.95.0")]
     #[must_use = "if you don't need a reference to the value, use `Vec::push` instead"]
-    pub fn push_mut(&mut self, value: T) -> &mut T {
+    pub fn push_mut<'a>(&'a mut self, value: T) -> &'a mut T
+    /*@
+    req thread_token(currentThread) &*& *self |-> ?v &*& Vec(currentThread, v, ?id, ?p, ?cap, ?n) &*&
+        array_at_lft(id.lft, p, n, ?xs) &*& foreach(xs, own(currentThread)) &*&
+        array_at_lft_(id.lft, p + n, cap - n, _) &*& <T>.own(currentThread, value);
+    @*/
+    /*@
+    ens thread_token(currentThread) &*& *self |-> ?w &*& Vec(currentThread, w, id, ?p1, ?cap1, n + 1) &*&
+        array_at_lft(id.lft, p1, n, xs) &*& foreach(xs, own(currentThread)) &*&
+        array_at_lft_(id.lft, p1 + (n + 1), cap1 - (n + 1), _) &*&
+        result == p1 + n &*& points_to_at_lft(id.lft, p1 + n, value) &*& <T>.own(currentThread, value);
+    @*/
+    /*@
+    safety_proof {
+        open_full_borrow_strong_('a, Vec_full_borrow_content::<T, A>(_t, self));
+        open Vec_full_borrow_content::<T, A>(_t, self)();
+        open <Vec<T, A>>.own(_t, ?v0);
+        assert Vec(_t, v0, ?aid, ?base0, ?capacity, ?len);
+        open_points_to(&(*self).buf);
+        close_points_to(self);
+        let result = call();
+        assert Vec(_t, _, aid, ?base, _, _);
+        Vec_inv();
+        if std::mem::size_of::<T>() != 0 {
+            if lifetime_inclusion('static, aid.lft) {
+                static_outlives('a);
+                lifetime_inclusion_trans('a, 'static, aid.lft);
+            } else {
+                // Rust implied bound for &'a mut Vec<T, A>, checked by rustc (see README).
+                assume(lifetime_inclusion('a, lft_of_type::<A>()));
+                lifetime_inclusion_trans('a, lft_of_type::<A>(), aid.lft);
+            }
+        }
+        lend_slot('a, _t, self, aid, base, len);
+    }
+    @*/
+    {
+        //@ Vec_inv();
+        //@ open Vec(currentThread, v, id, p, cap, n);
+        //@ open raw_vec::RawVec(currentThread, v.buf, id, p, cap);
+        //@ open raw_vec::RawVecInner(currentThread, v.buf.inner, _, _, _, _);
+        //@ open_points_to(self);
+        //@ close_points_to(&(*self).buf);
         // Inform codegen that the length does not change across grow_one().
         let len = self.len;
+        //@ let b = precreate_ref(&(*self).buf);
+        //@ init_ref_readonly(b, 1/2);
         // This will panic or abort if we would allocate > isize::MAX bytes
         // or if the length increment would overflow for zero-sized types.
         if len == self.buf.capacity() {
+            //@ end_ref_readonly(b);
+            //@ close raw_vec::RawVecInner(currentThread, v.buf.inner, Layout::new::<T>(), id, p as *u8, cap);
+            //@ close raw_vec::RawVec(currentThread, v.buf, id, p, cap);
+            //@ raw_vec::RawVec_inv2::<T, A>();
+            //@ array_at_lft_to_array_at_lft_(p);
+            //@ open array_at_lft_(id.lft, p + n, 0, _);
             self.buf.grow_one();
+            //@ assert raw_vec::RawVec(currentThread, ?buf1, id, ?p1, ?cap1);
+            //@ raw_vec::RawVec_inv2::<T, A>();
+            //@ assert std::mem::size_of::<T>() != 0;
+            //@ assert array_at_lft_(id.lft, p1, cap1, ?vs1);
+            //@ array_at_lft__split(p1, n);
+            /*@
+            match xs {
+                nil => {
+                    open array_at_lft_(id.lft, p1, 0, _);
+                    close array_at_lft::<T>(id.lft, p1, 0, nil);
+                }
+                cons(x0, xs0) => {
+                    pred Spare() = array_at_lft_(id.lft, p1 + n, cap1 - n, drop(n, vs1));
+                    close Spare();
+                    array_at_lft__to_array_at_lft(p1, xs);
+                    open Spare();
+                }
+            }
+            @*/
+            //@ open raw_vec::RawVec(currentThread, buf1, id, p1, cap1);
+            //@ open raw_vec::RawVecInner(currentThread, buf1.inner, _, _, _, _);
         }
+        //@ if n != cap { end_ref_readonly(b); }
+        //@ assert (*self).buf |-> ?buf2;
+        //@ let p2 = buf2.inner.ptr.as_ptr() as *T;
+        //@ let cap2 = raw_vec::logical_capacity(buf2.inner.cap, std::mem::size_of::<T>());
+        //@ assert n < cap2;
+        //@ assert pointer_within_limits(p2 + n) == true;
+        //@ open_points_to(&(*self).buf);
+        //@ close_points_to(self);
         // ignore-tidy-undocumented-unsafe
         unsafe {
             let end = self.as_mut_ptr().add(len);
+            //@ assert array_at_lft_(id.lft, p2 + n, cap2 - n, ?spare2);
+            //@ open array_at_lft_(id.lft, p2 + n, cap2 - n, spare2);
+            //@ lifetime_inclusion_trans(func_lft, lft_of_type::<A>(), id.lft);
+            //@ let q = lifetime_token_trade(func_lft, 1/2, id.lft);
+            //@ open_points_to_at_lft_(end, q);
+            //@ points_to__limits(end);
+            /*@
+            {
+                let a = std::mem::align_of::<T>();
+                let size = std::mem::size_of::<T>();
+                std::alloc::Layout_inv(Layout::new::<T>());
+                size_align::<T>();
+                aligned_offset(xs, p2 as usize, size, a);
+                assert end as usize % a == 0;
+                assert end as usize != 0;
+                assert (end as pointer).provenance == (p2 as pointer).provenance;
+            }
+            @*/
             ptr::write(end, value);
+            //@ open_points_to(self);
             self.len = len + 1;
+            //@ close_points_to_at_lft(end);
+            //@ lifetime_token_trade_back(q, id.lft);
+            //@ points_to_at_lft_inv(end);
+            //@ close_points_to(self);
+            //@ close raw_vec::RawVecInner(currentThread, buf2.inner, Layout::new::<T>(), id, p2 as *u8, cap2);
+            //@ close raw_vec::RawVec(currentThread, buf2, id, p2, cap2);
+            //@ close Vec(currentThread, Vec::<T, A> { buf: buf2, len: n + 1 }, id, p2, cap2, n + 1);
             // SAFETY: We just wrote a value to the pointer that will live the lifetime of the reference.
             &mut *end
         }
@@ -2956,8 +3127,26 @@ impl<T, A: Allocator> Vec<T, A> {
     #[cfg(not(no_global_oom_handling))]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[track_caller]
-    pub fn insert(&mut self, index: usize, element: T) {
+    pub fn insert(&mut self, index: usize, element: T)
+    /*@
+    req thread_token(currentThread) &*& *self |-> ?v &*& <Vec<T, A>>.own(currentThread, v) &*&
+        <T>.own(currentThread, element);
+    @*/
+    //@ ens thread_token(currentThread) &*& *self |-> ?w &*& <Vec<T, A>>.own(currentThread, w);
+    {
+        //@ open <Vec<T, A>>.own(currentThread, v);
+        //@ assert Vec(currentThread, v, ?id, ?base, ?cap, ?n) &*& array_at_lft(id.lft, base, n, ?xs);
         let _ = self.insert_mut(index, element);
+        //@ assert *self |-> ?w &*& Vec(currentThread, w, id, ?base1, ?cap1, n + 1);
+        //@ let slot = base1 + index;
+        //@ assert points_to_at_lft(id.lft, slot, ?x);
+        //@ close array_at_lft(id.lft, slot, n - index + 1, cons(x, drop(index, xs)));
+        //@ array_at_lft_join(base1);
+        //@ foreach_split(xs, own(currentThread), index);
+        //@ close own::<T>(currentThread)(x);
+        //@ close foreach(cons(x, drop(index, xs)), own(currentThread));
+        //@ foreach_append(take(index, xs), cons(x, drop(index, xs)));
+        //@ close <Vec<T, A>>.own(currentThread, w);
     }
 
     /// Inserts an element at position `index` within the vector, shifting all
@@ -2987,7 +3176,48 @@ impl<T, A: Allocator> Vec<T, A> {
     #[stable(feature = "push_mut", since = "1.95.0")]
     #[track_caller]
     #[must_use = "if you don't need a reference to the value, use `Vec::insert` instead"]
-    pub fn insert_mut(&mut self, index: usize, element: T) -> &mut T {
+    pub fn insert_mut<'a>(&'a mut self, index: usize, element: T) -> &'a mut T
+    /*@
+    req thread_token(currentThread) &*& *self |-> ?v &*& Vec(currentThread, v, ?id, ?base, ?cap, ?n) &*&
+        array_at_lft(id.lft, base, n, ?xs) &*& array_at_lft_(id.lft, base + n, cap - n, _) &*&
+        if n < index {
+            ens false
+        } else {
+            ens thread_token(currentThread) &*& *self |-> ?w &*& Vec(currentThread, w, id, ?base1, ?cap1, n + 1) &*&
+                array_at_lft(id.lft, base1, index, take(index, xs)) &*&
+                points_to_at_lft(id.lft, base1 + index, element) &*&
+                array_at_lft(id.lft, base1 + (index + 1), n - index, drop(index, xs)) &*&
+                array_at_lft_(id.lft, base1 + (n + 1), cap1 - (n + 1), _) &*&
+                result == base1 + index
+        };
+    @*/
+    //@ ens true;
+    /*@
+    safety_proof {
+        open_full_borrow_strong_('a, Vec_full_borrow_content::<T, A>(_t, self));
+        open Vec_full_borrow_content::<T, A>(_t, self)();
+        open <Vec<T, A>>.own(_t, ?v0);
+        assert Vec(_t, v0, ?aid, ?base0, ?capacity, ?len) &*& array_at_lft(_, base0, len, ?xs);
+        open_points_to(&(*self).buf);
+        close_points_to(self);
+        let result = call();
+        assert Vec(_t, _, aid, ?base, _, _);
+        Vec_inv();
+        foreach_split(xs, own(_t), index);
+        if std::mem::size_of::<T>() != 0 {
+            if lifetime_inclusion('static, aid.lft) {
+                static_outlives('a);
+                lifetime_inclusion_trans('a, 'static, aid.lft);
+            } else {
+                // Rust implied bound for &'a mut Vec<T, A>, checked by rustc (see README).
+                assume(lifetime_inclusion('a, lft_of_type::<A>()));
+                lifetime_inclusion_trans('a, lft_of_type::<A>(), aid.lft);
+            }
+        }
+        lend_slot_at('a, _t, self, aid, base, index, len);
+    }
+    @*/
+    {
         #[cold]
         #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
         #[track_caller]
@@ -2996,16 +3226,74 @@ impl<T, A: Allocator> Vec<T, A> {
             panic!("insertion index (is {index}) should be <= len (is {len})");
         }
 
+        //@ Vec_inv();
+        //@ open Vec(currentThread, v, id, base, cap, n);
+        //@ let self_ref = precreate_ref(self);
+        //@ init_ref_readonly(self_ref, 1/2);
         let len = self.len();
+        //@ end_ref_readonly(self_ref);
         if index > len {
-            assert_failed(index, len);
+            //@ assume(false); // Nested panic helper, see NESTED_PANIC in check.py.
+            assert_failed(index, len); //~allow_dead_code
         }
 
+        //@ open raw_vec::RawVec(currentThread, v.buf, id, base, cap);
+        //@ open raw_vec::RawVecInner(currentThread, v.buf.inner, _, _, _, _);
+        //@ open_points_to(self);
+        //@ close_points_to(&(*self).buf);
+        //@ let b = precreate_ref(&(*self).buf);
+        //@ init_ref_readonly(b, 1/2);
         // space for the new element
         if len == self.buf.capacity() {
+            //@ end_ref_readonly(b);
+            //@ close raw_vec::RawVecInner(currentThread, v.buf.inner, Layout::new::<T>(), id, base as *u8, cap);
+            //@ close raw_vec::RawVec(currentThread, v.buf, id, base, cap);
+            //@ raw_vec::RawVec_inv2::<T, A>();
+            //@ array_at_lft_to_array_at_lft_(base);
+            //@ open array_at_lft_(id.lft, base + n, 0, _);
             self.buf.grow_one();
+            //@ assert raw_vec::RawVec(currentThread, ?buf1, id, ?p1, ?cap1);
+            //@ raw_vec::RawVec_inv2::<T, A>();
+            //@ assert std::mem::size_of::<T>() != 0;
+            //@ assert array_at_lft_(id.lft, p1, cap1, ?vs1);
+            //@ array_at_lft__split(p1, n);
+            /*@
+            match xs {
+                nil => {
+                    open array_at_lft_(id.lft, p1, 0, _);
+                    close array_at_lft::<T>(id.lft, p1, 0, nil);
+                }
+                cons(x0, xs0) => {
+                    pred Spare() = array_at_lft_(id.lft, p1 + n, cap1 - n, drop(n, vs1));
+                    close Spare();
+                    array_at_lft__to_array_at_lft(p1, xs);
+                    open Spare();
+                }
+            }
+            @*/
+            //@ open raw_vec::RawVec(currentThread, buf1, id, p1, cap1);
+            //@ open raw_vec::RawVecInner(currentThread, buf1.inner, _, _, _, _);
         }
-
+        //@ if n != cap { end_ref_readonly(b); }
+        //@ assert (*self).buf |-> ?buf2;
+        //@ let p2 = buf2.inner.ptr.as_ptr() as *T;
+        //@ let cap2 = raw_vec::logical_capacity(buf2.inner.cap, std::mem::size_of::<T>());
+        //@ assert n < cap2;
+        //@ let hole = p2 + index;
+        //@ let size = std::mem::size_of::<T>();
+        //@ let a = std::mem::align_of::<T>();
+        //@ std::alloc::Layout_inv(Layout::new::<T>());
+        //@ size_align::<T>();
+        //@ aligned_offset(take(index, xs), p2 as usize, size, a);
+        //@ aligned_offset([element], hole as usize, size, a);
+        //@ array_at_lft_split(p2, index);
+        //@ assert array_at_lft_(id.lft, p2 + n, cap2 - n, ?spare2);
+        //@ open array_at_lft_(id.lft, p2 + n, cap2 - n, spare2);
+        //@ assert array_at_lft_(id.lft, p2 + (n + 1), cap2 - (n + 1), ?ss);
+        //@ open_points_to(&(*self).buf);
+        //@ close_points_to(self);
+        //@ lifetime_inclusion_trans(func_lft, lft_of_type::<A>(), id.lft);
+        //@ let q = lifetime_token_trade(func_lft, 1/2, id.lft);
         // ignore-tidy-undocumented-unsafe
         unsafe {
             // infallible
@@ -3013,14 +3301,57 @@ impl<T, A: Allocator> Vec<T, A> {
             let p = self.as_mut_ptr().add(index);
             {
                 if index < len {
+                    //@ let count = n - index;
+                    //@ let rest = drop(index, xs);
+                    //@ to_u8s__at_lft(p2 + n);
+                    //@ assert array_at_lft_(id.lft, (p2 + n) as *u8, size, ?last);
+                    //@ array_at_lft_to_array_at_lft_(hole);
+                    //@ array_at_lft__to_u8s_at_lft_(hole, count);
+                    //@ assert array_at_lft_(id.lft, hole as *u8, count * size, ?moved);
+                    //@ array_at_lft__join(hole as *u8);
+                    //@ open_array_at_lft_(hole as *u8, q);
+                    //@ array__split(hole as *u8, count * size);
+                    //@ take_append_l(count * size, moved, last);
+                    //@ drop_append(count * size, moved, last);
+                    //@ close exists::<option<isize>>(some(1));
                     // Shift everything over to make space. (Duplicating the
                     // `index`th element into two consecutive places.)
                     ptr::copy(p, p.add(1), len - index);
+                    //@ array__join(hole as *u8);
+                    //@ close_array_at_lft_(hole as *u8);
+                    //@ array_at_lft__split(hole as *u8, size);
+                    //@ drop_append(size, take(size, moved), moved);
+                    /*@
+                    {
+                        pred Rest() = array_at_lft_(id.lft, p2 + (n + 1), cap2 - (n + 1), ss);
+                        close Rest();
+                        u8s_at_lft__to_array_at_lft_(hole + 1, count);
+                        array_at_lft__to_array_at_lft(hole + 1, rest);
+                        u8s_at_lft__to_array_at_lft_(hole, 1);
+                        open array_at_lft_(id.lft, hole, 1, _);
+                        open array_at_lft_(id.lft, hole + 1, 0, _);
+                        open Rest();
+                    }
+                    @*/
                 }
+                /*@
+                if index == n {
+                    open array_at_lft(id.lft, hole, 0, _);
+                    close array_at_lft::<T>(id.lft, hole + 1, 0, nil);
+                }
+                @*/
+                //@ open_points_to_at_lft_(hole, q);
+                //@ points_to__limits(hole);
                 // Write it in, overwriting the first copy of the `index`th
                 // element.
                 ptr::write(p, element);
+                //@ close_points_to_at_lft(hole);
             }
+            //@ lifetime_token_trade_back(q, id.lft);
+            //@ assert *self |-> ?v3;
+            //@ close raw_vec::RawVecInner(currentThread, buf2.inner, Layout::new::<T>(), id, p2 as *u8, cap2);
+            //@ close raw_vec::RawVec(currentThread, buf2, id, p2, cap2);
+            //@ close Vec(currentThread, v3, id, p2, cap2, n);
             self.set_len(len + 1);
             &mut *p
         }

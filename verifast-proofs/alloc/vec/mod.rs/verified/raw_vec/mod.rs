@@ -407,6 +407,175 @@ lem init_ref_RawVec<T, A>(p: *RawVec<T, A>)
 
 @*/
 
+/*@
+// Growth helpers for the ported grow_one, adapted from the release's Vec
+// example. They share a RawVecInner for the duration of an allocator call.
+// Only the abort-mode proof keeps them (see PORTED_GHOST in check.py).
+
+pred_ctor RawVecInner_frac_borrow_content<A>(l: *RawVecInner<A>, elemLayout: Layout, ptr: *u8, capacity: usize)(;) =
+    struct_RawVecInner_padding(l) &*&
+    (*l).ptr |-> ?u &*&
+    (*l).cap |-> ?cap &*&
+    capacity == logical_capacity(cap, elemLayout.size()) &*&
+    ptr == u.as_ptr() &*&
+    ptr as usize % elemLayout.align() == 0 &*&
+    pointer_within_limits(ptr) == true &*&
+    elemLayout.repeat(capacity) == some(pair(?allocLayout, ?stride));
+
+pred RawVecInner_share_<A>(k: lifetime_t, t: thread_id_t, l: *RawVecInner<A>, elemLayout: Layout, alloc_id: alloc_id_t, ptr: *u8, capacity: usize) =
+    pointer_within_limits(&(*l).alloc) == true &*&
+    [_]std::alloc::Allocator_share(k, t, &(*l).alloc, alloc_id) &*&
+    elemLayout.repeat(capacity) != none &*& capacity <= usize::MAX &*&
+    [_]frac_borrow(k, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)) &*& ptr != 0;
+
+lem RawVecInner_share__inv<A>()
+    req [_]RawVecInner_share_::<A>(?k, ?t, ?l, ?elemLayout, ?alloc_id, ?ptr, ?capacity);
+    ens ptr != 0 &*& elemLayout.repeat(capacity) != none &*& capacity <= usize::MAX;
+{
+    open RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity);
+}
+
+
+pred RawVecInner_share0_end_token<A>(k: lifetime_t, t: thread_id_t, l: *RawVecInner<A>, elemLayout: Layout, alloc_id: alloc_id_t, ptr: *u8, capacity: usize) =
+    borrow_end_token(k, std::alloc::Allocator_full_borrow_content_(t, &(*l).alloc, alloc_id)) &*&
+    borrow_end_token(k, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)) &*&
+    elemLayout.repeat(capacity) == some(pair(?allocLayout, ?stride));
+
+lem share_RawVecInner0<A>(k: lifetime_t, l: *RawVecInner<A>, elemLayout: Layout, ptr: *u8, capacity: usize)
+    nonghost_callers_only
+    req [?q]lifetime_token(k) &*&
+        *l |-> ?self_ &*&
+        Allocator(?t, self_.alloc, ?alloc_id) &*&
+        capacity == logical_capacity(self_.cap, elemLayout.size()) &*&
+        ptr == self_.ptr.as_ptr() &*&
+        ptr as usize % elemLayout.align() == 0 &*&
+        pointer_within_limits(ptr) == true &*&
+        elemLayout.repeat(capacity) == some(pair(?allocLayout, ?stride));
+    ens [q]lifetime_token(k) &*&
+        [_]RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity) &*&
+        RawVecInner_share0_end_token(k, t, l, elemLayout, alloc_id, ptr, capacity);
+{
+    close RawVecInner_frac_borrow_content::<A>(l, elemLayout, ptr, capacity)();
+    borrow(k, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity));
+    full_borrow_into_frac(k, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity));
+    points_to_limits(&(*l).alloc);
+    std::alloc::close_Allocator_full_borrow_content_(t, &(*l).alloc);
+    borrow(k, std::alloc::Allocator_full_borrow_content_(t, &(*l).alloc, alloc_id));
+    std::alloc::share_Allocator_full_borrow_content_(k, t, &(*l).alloc, alloc_id);
+    std::num::niche_types::UsizeNoHighBit_inv(self_.cap);
+    close RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity);
+    close RawVecInner_share0_end_token(k, t, l, elemLayout, alloc_id, ptr, capacity);
+    leak RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity);
+}
+
+lem end_share_RawVecInner0<A>(l: *RawVecInner<A>)
+    nonghost_callers_only
+    req RawVecInner_share0_end_token(?k, ?t, l, ?elemLayout, ?alloc_id, ?ptr, ?capacity) &*& [_]lifetime_dead_token(k);
+    ens *l |-> ?self_ &*&
+        Allocator(t, self_.alloc, alloc_id) &*&
+        capacity == logical_capacity(self_.cap, elemLayout.size()) &*&
+        ptr == self_.ptr.as_ptr() &*&
+        ptr as usize % elemLayout.align() == 0 &*&
+        pointer_within_limits(ptr) == true &*&
+        elemLayout.repeat(capacity) == some(pair(?allocLayout, ?stride));
+{
+    open RawVecInner_share0_end_token(k, t, l, elemLayout, alloc_id, ptr, capacity);
+    borrow_end(k, std::alloc::Allocator_full_borrow_content_(t, &(*l).alloc, alloc_id));
+    std::alloc::open_Allocator_full_borrow_content_(t, &(*l).alloc, alloc_id);
+    borrow_end(k, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity));
+    open RawVecInner_frac_borrow_content::<A>(l, elemLayout, ptr, capacity)();
+}
+
+lem init_ref_RawVecInner_<A>(l: *RawVecInner<A>)
+    nonghost_callers_only
+    req ref_init_perm(l, ?l0) &*&
+        [_]RawVecInner_share_(?k, ?t, l0, ?elemLayout, ?alloc_id, ?ptr, ?capacity) &*&
+        [?q]lifetime_token(k);
+    ens [q]lifetime_token(k) &*&
+        [_]RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity) &*&
+        [_]frac_borrow(k, ref_initialized_(l));
+{
+    open_ref_init_perm_RawVecInner(l);
+    open RawVecInner_share_(k, t, l0, elemLayout, alloc_id, ptr, capacity);
+    std::alloc::init_ref_Allocator_share(k, t, &(*l).alloc);
+    frac_borrow_sep(k, RawVecInner_frac_borrow_content(l0, elemLayout, ptr, capacity), ref_initialized_(&(*l).alloc));
+    open_frac_borrow_strong_(
+        k,
+        sep_(RawVecInner_frac_borrow_content(l0, elemLayout, ptr, capacity), ref_initialized_(&(*l).alloc)),
+        q);
+    open [?f]sep_(RawVecInner_frac_borrow_content(l0, elemLayout, ptr, capacity), ref_initialized_(&(*l).alloc))();
+    open [f]RawVecInner_frac_borrow_content::<A>(l0, elemLayout, ptr, capacity)();
+    open [f]ref_initialized_::<A>(&(*l).alloc)();
+    let ptr_ = (*l0).ptr;
+    let cap_ = (*l0).cap;
+    init_ref_readonly(&(*l).ptr, 1/2);
+    init_ref_readonly(&(*l).cap, 1/2);
+    init_ref_padding_RawVecInner(l, 1/2);
+    {
+        pred P() = ref_padding_initialized(l);
+        close [1 - f]P();
+        close_ref_initialized_RawVecInner(l);
+        open P();
+    }
+    close [f/2]RawVecInner_frac_borrow_content::<A>(l, elemLayout, ptr, capacity)();
+    close scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity))();
+    close [f]ref_initialized_::<RawVecInner<A>>(l)();
+    close scaledp(f, ref_initialized_(l))();
+    close sep_(scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)), scaledp(f, ref_initialized_(l)))();
+    
+    {
+        pred Ctx() =
+            ref_padding_end_token(l, l0, f/2) &*& [f/2]struct_RawVecInner_padding(l0) &*& [1 - f]ref_padding_initialized(l) &*&
+            ref_readonly_end_token(&(*l).ptr, &(*l0).ptr, f/2) &*& [f/2](*l0).ptr |-> ptr_ &*& [1 - f]ref_initialized(&(*l).ptr) &*&
+            ref_readonly_end_token(&(*l).cap, &(*l0).cap, f/2) &*& [f/2](*l0).cap |-> cap_ &*& [1 - f]ref_initialized(&(*l).cap);
+        close Ctx();
+        produce_lem_ptr_chunk restore_frac_borrow(
+                Ctx,
+                sep_(scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)), scaledp(f, ref_initialized_(l))),
+                f,
+                sep_(RawVecInner_frac_borrow_content(l0, elemLayout, ptr, capacity), ref_initialized_(&(*l).alloc)))() {
+            open sep_(scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)), scaledp(f, ref_initialized_(l)))();
+            open scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity))();
+            open RawVecInner_frac_borrow_content::<A>(l, elemLayout, ptr, capacity)();
+            open scaledp(f, ref_initialized_(l))();
+            open ref_initialized_::<RawVecInner<A>>(l)();
+            open Ctx();
+            open_ref_initialized_RawVecInner(l);
+            end_ref_readonly(&(*l).ptr);
+            end_ref_readonly(&(*l).cap);
+            end_ref_padding_RawVecInner(l);
+            close [f]RawVecInner_frac_borrow_content::<A>(l0, elemLayout, ptr, capacity)();
+            close [f]ref_initialized_::<A>(&(*l).alloc)();
+            close [f]sep_(RawVecInner_frac_borrow_content(l0, elemLayout, ptr, capacity), ref_initialized_(&(*l).alloc))();
+        } {
+            close_frac_borrow_strong_();
+        }
+    }
+    full_borrow_into_frac(k, sep_(scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)), scaledp(f, ref_initialized_(l))));
+    frac_borrow_split(k, scaledp(f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity)), scaledp(f, ref_initialized_(l)));
+    frac_borrow_implies_scaled(k, f/2, RawVecInner_frac_borrow_content(l, elemLayout, ptr, capacity));
+    frac_borrow_implies_scaled(k, f, ref_initialized_(l));
+    assert pointer_within_limits(ref_origin(&(*l0).alloc)) == true;
+    close RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity);
+    leak RawVecInner_share_(k, t, l, elemLayout, alloc_id, ptr, capacity);
+}
+
+@*/
+
+/*@
+// Allocator::grow axiom. On success the pinned std specification of
+// Allocator::grow returns the new block with unknown contents, unlike its
+// specification of shrink. The Allocator documentation and the default grow,
+// which copies old_layout.size() bytes, keep the old contents. finish_grow
+// applies this lemma once, right after its grow call succeeds.
+lem Allocator_grow_keeps_contents(p: *u8, bs: list<option<u8>>)
+    req array_at_lft_(?k, p, ?n, _) &*& length(bs) <= n;
+    ens array_at_lft_(k, p, n, ?bs1) &*& take(length(bs), bs1) == bs;
+{
+    assume(false);
+}
+@*/
+
 impl<T> RawVec<T, Global> {
     /// Creates the biggest possible `RawVec` (on the system heap)
     /// without allocating. If `T` has positive size, then this makes a
@@ -469,7 +638,10 @@ impl RawVecInner<Global> {
 //   to round up a request of less than 8 bytes to at least 8 bytes.
 // - 4 if elements are moderate-sized (<= 1 KiB).
 // - 1 otherwise, to avoid wasting too much space for very short Vecs.
-const fn min_non_zero_cap(size: usize) -> usize {
+const fn min_non_zero_cap(size: usize) -> usize
+//@ req true;
+//@ ens 1 <= result;
+{
     if size == 1 {
         8
     } else if size <= 1024 {
@@ -497,9 +669,39 @@ const impl<T, A: [const] Allocator + [const] Destruct> RawVec<T, A> {
     /// caller to ensure `len == self.capacity()`.
     #[cfg(not(no_global_oom_handling))]
     #[inline(never)]
-    pub(crate) fn grow_one(&mut self) {
+    pub(crate) fn grow_one(&mut self)
+    /*@
+    req thread_token(?t) &*& t == currentThread &*&
+        *self |-> ?self0 &*& RawVec(t, self0, ?alloc_id, ?ptr0, ?capacity0) &*&
+        array_at_lft_(alloc_id.lft, ptr0, capacity0, ?vs);
+    @*/
+    /*@
+    ens thread_token(t) &*&
+        *self |-> ?self1 &*& RawVec(t, self1, alloc_id, ?ptr1, ?capacity1) &*&
+        array_at_lft_(alloc_id.lft, ptr1, capacity1, ?vs1) &*&
+        take(capacity0, vs1) == vs &*& capacity0 < capacity1;
+    @*/
+    /*@
+    safety_proof {
+        open <RawVec<T, A>>.own(_t, ?self0);
+        call();
+        close <RawVec<T, A>>.own(_t, *self);
+    }
+    @*/
+    {
+        //@ size_align::<T>();
+        //@ std::alloc::Layout_inv(Layout::new::<T>());
+        //@ open RawVec(t, self0, alloc_id, ptr0, capacity0);
+        //@ array_at_lft__to_u8s_at_lft_(ptr0, capacity0);
+        //@ open_points_to(self);
         // SAFETY: All calls on self.inner pass T::LAYOUT as the elem_layout
-        unsafe { self.inner.grow_one(T::LAYOUT) }
+        unsafe { self.inner.grow_one(T::LAYOUT); }
+        //@ close_points_to(self);
+        //@ assert RawVecInner(t, ?inner1, _, alloc_id, ?ptr1, ?capacity1);
+        //@ assert array_at_lft_(alloc_id.lft, ptr1, capacity1 * std::mem::size_of::<T>(), ?bs1);
+        //@ close RawVec(t, *self, alloc_id, ptr1 as *T, capacity1);
+        //@ u8s_at_lft__to_array_at_lft_(ptr1 as *T, capacity1);
+        //@ vals__of_u8s__take::<T>(capacity0, bs1, capacity1);
     }
 }
 
@@ -938,10 +1140,30 @@ const impl<A: [const] Allocator + [const] Destruct> RawVecInner<A> {
     /// - `elem_layout`'s size must be a multiple of its alignment
     #[cfg(not(no_global_oom_handling))]
     #[inline]
-    unsafe fn grow_one(&mut self, elem_layout: Layout) {
+    unsafe fn grow_one(&mut self, elem_layout: Layout)
+    /*@
+    req thread_token(?t) &*& t == currentThread &*&
+        elem_layout.size() % elem_layout.align() == 0 &*&
+        *self |-> ?self0 &*&
+        RawVecInner(t, self0, elem_layout, ?alloc_id, ?ptr0, ?capacity0) &*&
+        array_at_lft_(alloc_id.lft, ptr0, capacity0 * elem_layout.size(), ?bs);
+    @*/
+    /*@
+    ens thread_token(t) &*& *self |-> ?self1 &*&
+        RawVecInner(t, self1, elem_layout, alloc_id, ?ptr1, ?capacity1) &*&
+        array_at_lft_(alloc_id.lft, ptr1, capacity1 * elem_layout.size(), ?bs1) &*&
+        take(capacity0 * elem_layout.size(), bs1) == bs &*& capacity0 < capacity1;
+    @*/
+    {
+        //@ RawVecInner_inv2::<A>();
+        //@ open RawVecInner(t, self0, elem_layout, alloc_id, ptr0, capacity0);
+        //@ std::num::niche_types::UsizeNoHighBit_inv(self0.cap);
+        //@ close RawVecInner(t, self0, elem_layout, alloc_id, ptr0, capacity0);
+        //@ open_points_to(self);
         // SAFETY: Precondition passed to caller
         if let Err(err) = unsafe { self.grow_amortized(self.cap.as_inner(), 1, elem_layout) } {
-            handle_error(err);
+            //@ assume(false); // Diverging error handler, see DIVERGING in check.py.
+            handle_error(err); //~allow_dead_code
         }
     }
 
@@ -955,32 +1177,105 @@ const impl<A: [const] Allocator + [const] Destruct> RawVecInner<A> {
         len: usize,
         additional: usize,
         elem_layout: Layout,
-    ) -> Result<(), TryReserveError> {
+    ) -> Result<(), TryReserveError>
+    /*@
+    req thread_token(?t) &*& t == currentThread &*&
+        elem_layout.size() % elem_layout.align() == 0 &*&
+        *self |-> ?self0 &*&
+        RawVecInner(t, self0, elem_layout, ?alloc_id, ?ptr0, ?capacity0) &*&
+        array_at_lft_(alloc_id.lft, ptr0, capacity0 * elem_layout.size(), ?bs) &*&
+        (elem_layout.size() == 0 || capacity0 < len + additional);
+    @*/
+    /*@
+    ens thread_token(t) &*&
+        *self |-> ?self1 &*&
+        match result {
+            Result::Ok(u) =>
+                RawVecInner(t, self1, elem_layout, alloc_id, ?ptr1, ?capacity1) &*&
+                array_at_lft_(alloc_id.lft, ptr1, capacity1 * elem_layout.size(), ?bs1) &*&
+                take(capacity0 * elem_layout.size(), bs1) == bs &*&
+                1 <= elem_layout.size() &*& len + additional <= capacity1,
+            Result::Err(e) =>
+                RawVecInner(t, self1, elem_layout, alloc_id, ptr0, capacity0) &*&
+                array_at_lft_(alloc_id.lft, ptr0, capacity0 * elem_layout.size(), bs) &*&
+                <collections::TryReserveError>.own(t, e)
+        };
+    @*/
+    {
         // This is ensured by the calling contexts.
-        debug_assert!(additional > 0);
+        if cfg!(debug_assertions) { //~allow_dead_code // FIXME: The source location associated with a dead `else` branch is the entire `if` statement :-(
+            assert!(additional > 0);
+        }
 
         if elem_layout.size() == 0 {
             // Since we return a capacity of `usize::MAX` when `elem_size` is
             // 0, getting to here necessarily means the `RawVec` is overfull.
+            //@ close <collections::TryReserveErrorKind>.own(t, collections::TryReserveErrorKind::CapacityOverflow);
             return Err(CapacityOverflow.into());
         }
 
         // Nothing we can really do about these checks, sadly.
+        //@ close <collections::TryReserveErrorKind>.own(t, collections::TryReserveErrorKind::CapacityOverflow);
         let required_cap = len.checked_add(additional).ok_or(CapacityOverflow)?;
+        //@ leak <collections::TryReserveErrorKind>.own(t, collections::TryReserveErrorKind::CapacityOverflow);
 
+        //@ open_points_to(self);
+        //@ std::num::niche_types::UsizeNoHighBit_inv(self0.cap);
         // This guarantees exponential growth. The doubling cannot overflow
         // because `cap <= isize::MAX` and the type of `cap` is `usize`.
-        let cap = cmp::max(self.cap.as_inner() * 2, required_cap);
-        let cap = cmp::max(min_non_zero_cap(elem_layout.size()), cap);
+        let cap0 = cmp::max(self.cap.as_inner() * 2, required_cap);
+        let cap = cmp::max(min_non_zero_cap(elem_layout.size()), cap0);
 
-        // SAFETY:
-        // - cap >= len + additional
-        // - other preconditions passed to caller
-        let ptr = unsafe { self.finish_grow(cap, elem_layout)? };
+        //@ let k = begin_lifetime();
+        //@ open RawVecInner(t, self0, elem_layout, alloc_id, ptr0, capacity0);
+        //@ share_RawVecInner0(k, self, elem_layout, ptr0, capacity0);
+        //@ let self_ref = precreate_ref(self);
+        //@ init_ref_RawVecInner_(self_ref);
+        //@ open_frac_borrow(k, ref_initialized_(self_ref), 1/2);
+        //@ open [?f]ref_initialized_::<RawVecInner<A>>(self_ref)();
+        let finish_grow_result;
+        {
+            //@ let_lft 'a = k;
+            finish_grow_result = unsafe { self.finish_grow/*@::<A, 'a>@*/(cap, elem_layout) };
+        }
+        //@ close [f]ref_initialized_::<RawVecInner<A>>(self_ref)();
+        //@ close_frac_borrow(f, ref_initialized_(self_ref));
+        //@ end_lifetime(k);
+        //@ end_share_RawVecInner0(self);
+        
+        //@ open_points_to(self);
+        
+        //@ mul_mono_l(1, elem_layout.size(), cap);
 
-        // SAFETY: `finish_grow` would have failed if `cap > isize::MAX`
-        unsafe { self.set_ptr_and_cap(ptr, cap) };
-        Ok(())
+        // SAFETY: Precondition passed to caller + `current_memory` does the right thing
+        match core::ops::Try::branch(finish_grow_result) {
+            core::ops::ControlFlow::Break(residual) => {
+                //@ let self1 = *self;
+                //@ close RawVecInner(t, self1, elem_layout, alloc_id, ptr0, capacity0);
+                core::ops::FromResidual::from_residual(residual)
+            }
+            core::ops::ControlFlow::Continue(ptr) => {
+                unsafe {
+                    // SAFETY: layout_array would have resulted in a capacity overflow if we tried to allocate more than `isize::MAX` items
+                    self.set_ptr_and_cap(ptr, cap);
+                    //@ let self1 = *self;
+                    //@ std::alloc::alloc_block_in_aligned(ptr.as_ptr() as *u8);
+                    //@ std::num::niche_types::UsizeNoHighBit_as_inner_new(cap);
+                    //@ mul_zero(elem_layout.size(), cap);
+                    //@ assert 0 <= self0.cap.as_inner();
+                    //@ assert 0 <= logical_capacity(self0.cap, elem_layout.size());
+                    //@ assert cap != 0;
+                    //@ std::alloc::Layout_inv(elem_layout);
+                    //@ assert 0 <= cap * elem_layout.size();
+                    //@ assert cap * elem_layout.size() <= isize::MAX - isize::MAX % elem_layout.align();
+                    //@ std::alloc::Layout_repeat_some_size_aligned(elem_layout, cap);
+                    //@ assert ptr.as_ptr() as usize % Layout::from_size_align(cap * elem_layout.size(), elem_layout.align()).align() == 0;
+                    //@ std::alloc::Layout_align_Layout_from_size_align(cap * elem_layout.size(), elem_layout.align());
+                    //@ close RawVecInner::<A>(t, self1, elem_layout, alloc_id, ptr.as_ptr() as *u8, cap);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// # Safety
@@ -991,28 +1286,129 @@ const impl<A: [const] Allocator + [const] Destruct> RawVecInner<A> {
     // not marked inline(never) since we want optimizers to be able to observe the specifics of this
     // function, see tests/codegen-llvm/vec-reserve-extend.rs.
     #[cold]
-    unsafe fn finish_grow(
-        &self,
+    unsafe fn finish_grow<'a>(
+        &'a self,
         cap: usize,
         elem_layout: Layout,
-    ) -> Result<NonNull<[u8]>, TryReserveError> {
+    ) -> Result<NonNull<[u8]>, TryReserveError>
+    /*@
+    req thread_token(?t) &*& t == currentThread &*&
+        1 <= elem_layout.size() &*&
+        elem_layout.size() % elem_layout.align() == 0 &*&
+        [_]RawVecInner_share_('a, t, self, elem_layout, ?alloc_id, ?ptr0, ?capacity0) &*& [?q]lifetime_token('a) &*&
+        [_]frac_borrow('a, ref_initialized_(self)) &*&
+        if capacity0 * elem_layout.size() == 0 {
+            true
+        } else {
+            elem_layout.repeat(capacity0) == some(pair(?allocLayout, ?stride)) &*&
+            std::alloc::alloc_block_in(alloc_id, ptr0, allocLayout)
+        } &*&
+        array_at_lft_(alloc_id.lft, ptr0, capacity0 * elem_layout.size(), ?bs) &*&
+        capacity0 <= cap;
+    @*/
+    /*@
+    ens thread_token(t) &*& [q]lifetime_token('a) &*&
+        match result {
+            Result::Ok(new_ptr) =>
+                elem_layout.repeat(cap) == some(pair(?allocLayout, ?stride)) &*&
+                alloc_block_in(alloc_id, new_ptr.as_ptr() as *u8, allocLayout) &*&
+                array_at_lft_(alloc_id.lft, new_ptr.as_ptr() as *u8, cap * elem_layout.size(), ?bs1) &*&
+                take(capacity0 * elem_layout.size(), bs1) == bs &*&
+                cap * elem_layout.size() <= isize::MAX &*&
+                std::alloc::is_valid_layout(cap * elem_layout.size(), elem_layout.align()) == true,
+            Result::Err(e) =>
+                if capacity0 * elem_layout.size() == 0 {
+                    true
+                } else {
+                    elem_layout.repeat(capacity0) == some(pair(?allocLayout, ?stride)) &*&
+                    std::alloc::alloc_block_in(alloc_id, ptr0, allocLayout)
+                } &*&
+                array_at_lft_(alloc_id.lft, ptr0, capacity0 * elem_layout.size(), bs) &*&
+                <collections::TryReserveError>.own(currentThread, e)
+        };
+    @*/
+    {
+        //@ std::alloc::Layout_inv(elem_layout);
         let new_layout = layout_array(cap, elem_layout)?;
+        //@ std::alloc::Layout_repeat_some_size_aligned(elem_layout, cap);
+
+        //@ open RawVecInner_share_('a, t, self, elem_layout, alloc_id, ptr0, capacity0);
+        //@ std::alloc::Layout_inv(elem_layout);
+        /*@
+        if capacity0 * elem_layout.size() != 0 {
+            let elemLayout = elem_layout;
+            assert elemLayout.repeat(capacity0) == some(pair(?allocLayout, ?stride));
+            std::alloc::Layout_repeat_some_size_aligned(elemLayout, capacity0);
+            std::alloc::Layout_inv(allocLayout);
+        }
+        @*/
+        //@ std::alloc::Layout_size_Layout_from_size_align(capacity0 * elem_layout.size(), elem_layout.align());
+        //@ std::alloc::Layout_align_Layout_from_size_align(capacity0 * elem_layout.size(), elem_layout.align());
+        //@ open_frac_borrow('a, RawVecInner_frac_borrow_content(self, elem_layout, ptr0, capacity0), q/2);
+        //@ open [?f1]RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr0, capacity0)();
+        //@ let cap0 = (*self).cap;
+        //@ std::num::niche_types::UsizeNoHighBit_inv(cap0);
+        //@ close [f1]RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr0, capacity0)();
+        //@ close_frac_borrow(f1, RawVecInner_frac_borrow_content(self, elem_layout, ptr0, capacity0));
+        //@ mul_mono_l(1, elem_layout.size(), cap0.as_inner());
+        //@ mul_mono_l(1, elem_layout.size(), cap);
+        //@ mul_mono_l(capacity0, cap, elem_layout.size());
 
         // SAFETY: Upheld by caller.
         let memory = if let Some((ptr, old_layout)) = unsafe { self.current_memory(elem_layout) } {
             // FIXME(const-hack): switch to `debug_assert_eq`
-            debug_assert!(old_layout.align() == new_layout.align());
+            // debug_assert!(old_layout.align() == new_layout.align());
+            if cfg!(debug_assertions) { //~allow_dead_code
+                if !(old_layout.align() == new_layout.align()) {
+                    core::panicking::panic("assertion failed: old_layout.align() == new_layout.align()"); //~allow_dead_code
+                }
+            };
             // SAFETY: Upheld by caller.
             unsafe {
                 // The allocator checks for alignment equality
                 hint::assert_unchecked(old_layout.align() == new_layout.align());
-                self.alloc.grow(ptr, old_layout, new_layout)
+                //@ std::alloc::Layout_repeat_some_size_aligned(elem_layout, capacity0);
+                //@ assert elem_layout.repeat(capacity0) == some(pair(?allocLayout, ?stride));
+                //@ assert allocLayout == old_layout;
+                //@ assert ptr.as_ptr() as *u8 == ptr0;
+                //@ let alloc_ref = precreate_ref(&(*self).alloc);
+                //@ std::alloc::init_ref_Allocator_share::<A>('a, t, alloc_ref);
+                //@ open_frac_borrow('a, ref_initialized_::<A>(alloc_ref), q/2);
+                //@ open [?f2]ref_initialized_::<A>(alloc_ref)();
+                //@ std::alloc::close_Allocator_ref::<'a, A>(t, alloc_ref);
+                let r = self.alloc.grow/*@::<A, 'a>@*/(ptr, old_layout, new_layout);
+                //@ close [f2]ref_initialized_::<A>(alloc_ref)();
+                //@ close_frac_borrow(f2, ref_initialized_::<A>(alloc_ref));
+                //@ leak Allocator(_, _, _);
+                //@ match r { Result::Ok(new_ptr) => { Allocator_grow_keeps_contents(new_ptr.as_ptr() as *u8, bs); } Result::Err(grow_err) => {} } // Allocator::grow axiom, see GROW in check.py.
+                r
             }
         } else {
-            self.alloc.allocate(new_layout)
+            //@ open array_at_lft_(alloc_id.lft, ptr0, 0, bs);
+            //@ let alloc_ref = precreate_ref(&(*self).alloc);
+            //@ std::alloc::init_ref_Allocator_share::<A>('a, t, alloc_ref);
+            //@ open_frac_borrow('a, ref_initialized_::<A>(alloc_ref), q/2);
+            //@ open [?f2]ref_initialized_::<A>(alloc_ref)();
+            //@ std::alloc::close_Allocator_ref::<'a, A>(t, alloc_ref);
+            let r = self.alloc.allocate/*@::<A, 'a>@*/(new_layout);
+            //@ close [f2]ref_initialized_::<A>(alloc_ref)();
+            //@ close_frac_borrow(f2, ref_initialized_::<A>(alloc_ref));
+            //@ leak Allocator(_, _, _);
+            r
         };
 
-        memory.map_err(const |_| AllocError { layout: new_layout, non_exhaustive: () }.into())
+        // FIXME(const-hack) return to using `map_err` once `const_closures` is implemented
+        let new_layout_ref = &new_layout;
+        match memory {
+            Ok(ptr) => Ok(ptr),
+            Err(err) => {
+                let e = AllocError { layout: *new_layout_ref, non_exhaustive: () };
+                //@ std::alloc::close_Layout_own(t, new_layout);
+                //@ close_tuple_0_own(t);
+                //@ close <collections::TryReserveErrorKind>.own(t, e);
+                Err(e.into())
+            }
+        }
     }
 }
 
@@ -1209,8 +1605,32 @@ impl<A: Allocator> RawVecInner<A> {
     /// - `elem_layout`'s size must be a multiple of its alignment
     #[inline]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    const unsafe fn current_memory(&self, elem_layout: Layout) -> Option<(NonNull<u8>, Layout)> {
+    const unsafe fn current_memory(&self, elem_layout: Layout) -> Option<(NonNull<u8>, Layout)>
+    /*@
+    req [_]RawVecInner_share_(?k, ?t, self, elem_layout, ?alloc_id, ?ptr, ?capacity) &*&
+        [?q]lifetime_token(k) &*& elem_layout.size() % elem_layout.align() == 0;
+    @*/
+    /*@
+    ens [q]lifetime_token(k) &*&
+        if capacity * elem_layout.size() == 0 {
+            result == std::option::Option::None
+        } else {
+            result == std::option::Option::Some(?r) &*&
+            r.0.as_ptr() == ptr &*&
+            r.1 == Layout::from_size_align(capacity * elem_layout.size(), elem_layout.align())
+        };
+    @*/
+    //@ on_unwind_ens false;
+    {
+        //@ open RawVecInner_share_(k, t, self, elem_layout, alloc_id, ptr, capacity);
+        //@ open_frac_borrow(k, RawVecInner_frac_borrow_content(self, elem_layout, ptr, capacity), q);
+        //@ open [?f]RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr, capacity)();
+        //@ std::num::niche_types::UsizeNoHighBit_inv((*self).cap);
+        //@ std::alloc::Layout_inv(elem_layout);
+        //@ mul_zero(capacity, elem_layout.size());
         if elem_layout.size() == 0 || self.cap.as_inner() == 0 {
+            //@ close [f]RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr, capacity)();
+            //@ close_frac_borrow(f, RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr, capacity));
             None
         } else {
             // We could use Layout::array here which ensures the absence of isize and usize overflows
@@ -1219,9 +1639,18 @@ impl<A: Allocator> RawVecInner<A> {
             // support such types. So we can do better by skipping some checks and avoid an unwrap.
             // SAFETY: Upheld by caller, unless the element size is 0 which is checked against.
             unsafe {
+                //@ let elemLayout = elem_layout;
+                //@ assert elemLayout.repeat(capacity) == some(pair(?allocLayout, ?stride));
+                //@ std::alloc::Layout_repeat_some_size_aligned(elem_layout, capacity);
+                //@ std::alloc::Layout_inv(allocLayout);
+                //@ is_power_of_2_pos(elem_layout.align());
+                //@ div_rem_nonneg(isize::MAX, elem_layout.align());
                 let alloc_size = elem_layout.size().unchecked_mul(self.cap.as_inner());
                 let layout = Layout::from_size_align_unchecked(alloc_size, elem_layout.align());
-                Some((self.ptr, layout))
+                let ptr_ = self.ptr;
+                //@ close [f]RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr, capacity)();
+                //@ close_frac_borrow(f, RawVecInner_frac_borrow_content::<A>(self, elem_layout, ptr, capacity));
+                Some((ptr_, layout))
             }
         }
     }
@@ -1355,7 +1784,11 @@ impl<A: Allocator> RawVecInner<A> {
 
     #[inline]
     #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-    const unsafe fn set_ptr_and_cap(&mut self, ptr: NonNull<[u8]>, cap: usize) {
+    const unsafe fn set_ptr_and_cap(&mut self, ptr: NonNull<[u8]>, cap: usize)
+    //@ req (*self).ptr |-> _ &*& (*self).cap |-> _ &*& cap <= isize::MAX;
+    //@ ens (*self).ptr |-> ptr.as_non_null_ptr() &*& (*self).cap |-> UsizeNoHighBit::new(cap);
+    {
+        //@ std::ptr::NonNull_new_as_ptr(ptr.as_non_null_ptr());
         // Allocators currently return a `NonNull<[u8]>` whose length matches
         // the size requested. If that ever changes, the capacity here should
         // change to `ptr.len() / size_of::<T>()`.
@@ -1490,10 +1923,46 @@ const fn handle_error(e: TryReserveError) -> ! {
 
 #[inline]
 #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
-const fn layout_array(cap: usize, elem_layout: Layout) -> Result<Layout, TryReserveError> {
+const fn layout_array(cap: usize, elem_layout: Layout) -> Result<Layout, TryReserveError>
+//@ req thread_token(currentThread);
+/*@
+ens thread_token(currentThread) &*&
+    match result {
+        Result::Ok(layout) => elem_layout.repeat(cap) == some(pair(layout, ?stride)),
+        Result::Err(err) => <collections::TryReserveError>.own(currentThread, err)
+    };
+@*/
+/*@
+safety_proof {
+    leak <Layout>.own(_t, elem_layout);
+    let result = call();
+    match result {
+        Result::Ok(layout) => { std::alloc::close_Layout_own(_t, layout); }
+        Result::Err(e) => {}
+    }
+    close <std::result::Result<Layout, collections::TryReserveError>>.own(_t, result);
+}
+@*/
+{
     // This is only used with `elem_layout`s which are those of real rust types,
     // which lets us use the much-simpler `repeat_packed`.
-    debug_assert!(elem_layout.size() == elem_layout.pad_to_align().size());
+    // debug_assert!(elem_layout.size() == elem_layout.pad_to_align().size());
+    if cfg!(debug_assertions) { //~allow_dead_code
+        if !(elem_layout.size() == elem_layout.pad_to_align().size()) {
+            core::panicking::panic("assertion failed: elem_layout.size() == elem_layout.pad_to_align().size()");
+        }
+    };
 
-    elem_layout.repeat_packed(cap).map_err(const |_| CapacityOverflow.into())
+    // FIXME(const-hack) return to using `map` and `map_err` once `const_closures` is implemented
+    match elem_layout.repeat_packed(cap) {
+        Ok(layout) => {
+            //@ std::alloc::Layout_repeat_size_aligned_intro(elem_layout, cap);
+            Ok(layout)
+        }
+        Err(_) => {
+            let e = CapacityOverflow;
+            //@ close <collections::TryReserveErrorKind>.own(currentThread, e);
+            Err(e.into())
+        }
+    }
 }

@@ -54,11 +54,23 @@ PORTED = (
     ("Vec", "swap_remove", True),
     ("Vec", "try_remove", True),
     ("Vec", "remove", True),
+    ("Vec", "push_mut", True),
+    ("Vec", "push", True),
+    ("Vec", "insert_mut", True),
+    ("Vec", "insert", True),
     ("RawVec", "from_raw_parts_in", False),
     ("RawVec", "from_nonnull_in", False),
     ("RawVecInner", "from_raw_parts_in", False),
     ("RawVecInner", "from_nonnull_in", False),
     ("raw_vec", "new_cap", False),
+    ("raw_vec", "min_non_zero_cap", True),
+    ("raw_vec", "layout_array", True),
+    ("RawVecInner", "current_memory", False),
+    ("RawVecInner", "set_ptr_and_cap", False),
+    ("RawVecInner", "finish_grow", False),
+    ("RawVecInner", "grow_amortized", False),
+    ("RawVecInner", "grow_one", False),
+    ("RawVec", "grow_one", True),
 )
 PREFIX = {ty: prefix for ty, (prefix, _) in SELECTED.items()} | {"Vec<T>": "vec::Vec::<T>::", "raw_vec": "raw_vec::"}
 GHOST = re.compile(r"//@[^\n]*|/\*@.*?@\*/", re.S)
@@ -71,7 +83,7 @@ AXIOM = "/*@\n// Global allocator axiom."
 # neither specified nor called. Each method listed here cuts its out-of-bounds
 # path right before that call. The helper is safe code that returns `!`, and
 # with panic=abort the panic cannot unwind into the caller.
-NESTED_PANIC = ("swap_remove", "remove")
+NESTED_PANIC = ("swap_remove", "remove", "insert_mut")
 PANIC_CUT = "assume(false); // Nested panic helper, see NESTED_PANIC in check.py."
 
 
