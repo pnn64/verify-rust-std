@@ -103,17 +103,20 @@ predicates, borrower protocol and exact differences between verification inputs.
 | [Stored mutable references](#shortening-stored-mutable-references) | **Passed with explicit preconditions** in both modes. A by-value client checks layout, shortens each reference and checks the round trip. Optimized generic MIR selects the matching branch. Implicit conversion without stores remains open. |
 | [By-value lifetime coercion](#by-value-covariance) | **Machine-checked with explicit preconditions** for `Vec<T, &'b A>` to `Vec<T, &'a A>` in both modes. A client starting with `Vec<T, A>` derives the share by borrowing its allocator. The [safe insertion client](#returning-a-slot-through-the-borrowed-allocator) returns an ordinary mutable slot for the full temporary borrow. Recovery passes in both modes, with a separate caller crate for unwind. |
 | Covariant ownership transport and automatic translation of the type-outlives bound | **Blocked on the pinned setup** as described below. The unmodified covariant type interpretation does not verify end to end. |
+| [Further targets](#further-targets-under-abort) | **Passed with abort only.** `from_raw_parts`, `from_nonnull`, `from_nonnull_in`, `set_len`, `truncate`, `swap_remove` and `remove`, with their helpers. Safe methods pass their prototype checks. The Global constructors use one audited allocator axiom. `swap_remove` and `remove` cut the panic path at a nested helper. Unwind paths are not checked. |
 | Other Challenge 23 targets, constructor reachability for every possible state, other architectures, production destructor bodies and entire alloc crate | **Not attempted**. No production changes. |
 
 | VeriFast run | Abort | Unwind |
 | --- | ---: | ---: |
-| Public methods and two safe callers, ordinary ownership, two extra tests in abort only | 936 | 948 |
-| Scoped token checks including two direct clients, indexed Vec, safe round trip and ownership witness | 1,679 | 1,784 |
-| Covariant types, private copies including round trip, safe loan methods and additional scoped clients in abort only | 972 | 744 |
+| Public methods and two safe callers, ordinary ownership, two extra tests and the further targets in abort only | 1,328 | 952 |
+| Scoped token checks including two direct clients, indexed Vec, safe round trip and ownership witness | 1,683 | 1,788 |
+| Covariant types, private copies including round trip, safe loan methods and additional scoped clients in abort only | 976 | 748 |
 
-These are overlapping statement counts. The covariant unwind count
-rose from 715 to 744 when both method copies began calling
-`inlined_limits`. All other counts are unchanged. Both public configurations use
+These are overlapping statement counts. The ordinary abort count includes
+the [further targets](#further-targets-under-abort). Their RawVec helper
+lemma `mul_zero` adds four statements to every run. Earlier, the covariant
+unwind count rose from 715 to 744 when both method copies began calling
+`inlined_limits`. Both public configurations use
 the fixed-parameter harness. In the two [scoped public checks](guarded.py),
 the unindexed receiver includes a lifetime token fraction. VeriFast proves
 both prototypes without `-allow_assume` under that condition. The driver
@@ -208,7 +211,8 @@ events for **each** of `vec::Vec::<T, A>::pop` and
 `vec::Vec::<T, A>::push_within_capacity`. The driver also requires an executed
 return for each checked body. The selection covers
 `Vec::{capacity, len, as_ptr, as_mut_ptr}`, `RawVec::{ptr, capacity}` and
-`RawVecInner::{ptr, non_null, capacity}`. No other Challenge 23 body is claimed.
+`RawVecInner::{ptr, non_null, capacity}`. The [further targets](#further-targets-under-abort)
+are required separately in the abort run. No other Challenge 23 body is claimed.
 A missing name, unexpected return code or changed failure reason fails the run.
 
 ## Reproduction and measurements
@@ -1688,6 +1692,70 @@ discarded. The remaining zero-sized results concern the abstract element
 type and the stated model. Instantiating them with arbitrary named Rust
 structs still depends on sound treatment of those layouts.
 
+## Further targets under abort
+
+The fixed-parameter abort run also checks seven further targets. Their
+contracts and proofs are adapted from the release's
+[Vec example](https://github.com/verifast/verifast/tree/26.10/tests/rust/safe_abstraction/vec/verified).
+The [guide](README.md#further-targets-under-abort) lists the functions.
+The driver names each body in `PORTED`. The abort run must report body
+execution for each, and the prototype check for each safe method. No
+other configuration may verify them. The refinement from the fixed
+production crate to the proof crate must cover each of them.
+
+| Method | Adaptation |
+| --- | --- |
+| `from_raw_parts`, `from_parts` | Release contracts. Call the local Global axiom. |
+| `from_raw_parts_in`, `from_parts_in`, `set_len` | Release contracts. The UB check macro is expanded by hand as in the release. |
+| `RawVec` and `RawVecInner` constructors, `new_cap` | Release contracts. |
+| `truncate` | Release contract. Reopening Vec, RawVec and RawVecInner relates `as_mut_ptr` to the base. `Vec_inv2` bounds the subtraction. |
+| `swap_remove` | Release contract and safety proof. Local readonly references replace the release's shared Vec borrow. The out-of-bounds path keeps the release's cut, now audited. |
+| `try_remove` | New. One overlapping `ptr::copy` shifts the tail. `vals__of_u8s__take` recovers the original values. No trusted step. |
+| `remove` | New. Delegates to `try_remove` and cuts the `None` path. |
+
+Two trusted steps appear only here. `produce_Allocator_Global` restates
+the pinned std lemma for the crate's own `Global`. The driver requires
+exactly one lemma and one `assume(false)` in its delimited block.
+`swap_remove` and `remove` call a nested `fn assert_failed(..) -> !`.
+VeriFast 26.10 drops specless functions under `-skip_specless_fns`, and
+an annotation inside a function body becomes a ghost command. The nested
+helper therefore cannot be called. Each method has one `assume(false)`
+directly before that call. The driver requires exactly these two sites.
+The helper is safe code returning `!`. With `panic=abort`, nothing
+returns to the caller.
+
+Each mutant changes one executable fragment of a further target. All
+fourteen were rejected at the intended obligation in the named method.
+
+| Method | Mutation | Observed distinguishing evidence |
+| --- | --- | --- |
+| `from_parts_in` | Store `capacity` as the length | Cannot prove the stored length equals `length` |
+| `from_raw_parts_in` | Pass `length` as the capacity | Cannot prove `capacity <= capacity_` |
+| `set_len` | Delete the store | Cannot close `Vec` with `new_len` |
+| `truncate` | `>` for `>=` | Missing `array_at_lft` for the suffix at `ptr + len` |
+| `truncate` | Drop from offset 0 | Missing `array_at_lft` at the slice pointer |
+| `truncate` | Delete the length store | Cannot close `Vec` with `len` |
+| `swap_remove` | `>` for `>=` | Missing `points_to_at_lft` at `ptr + index` |
+| `swap_remove` | Copy two elements | Missing destination bytes for two elements |
+| `swap_remove` | Keep the length | Missing `Vec` with `length - 1` |
+| `try_remove` | `>` for `>=` | Missing `array_at_lft` at `base + index` |
+| `try_remove` | Copy one more element | Missing source bytes for `len - index` elements |
+| `try_remove` | Swap source and destination | Cannot prove the destination offset |
+| `try_remove` | Keep the length | Missing `Vec` with `length - 1` |
+| `remove` | Remove index 0 | Missing `array_at_lft` at `base + 0` |
+
+On 2026-12-22 in Paris the full suite passed on top of
+`7874679afc6`, with `swap_remove`, `try_remove` and `remove` in the
+working tree. It took **570.4 s** under WSL with `VF_VEC_JOBS=8` and a
+maximum child RSS of **550,080 KiB**. The abort proof crate verified
+1,328 statements. The earlier commit with the other further targets
+passed the same suite in 554.3 s.
+
+Unwind checking of these methods is future work. Each body would also
+have to restore the split header that `as_ptr` and `as_mut_ptr` leave
+on their modeled unwind path. The [guide](README.md#further-targets-under-abort)
+lists the blockers for the remaining targets.
+
 ## Trusted dependencies
 
 1. **Compiler and verification stack.** rustc, its type and borrow checks, MIR,
@@ -2041,6 +2109,12 @@ structs still depends on sound treatment of those layouts.
     from the [closed slot proof](#converting-a-closed-slot-loan).
     The ordinary caller creates and ends both local lifetimes. No new
     primitive, trusted lemma or caller interface was introduced.
+20. **Further targets.** The [abort-only targets](#further-targets-under-abort)
+    add the audited Global allocator axiom and two cuts before nested
+    panic helpers. The release's proof uses the same cut in `swap_remove`.
+    The targets rely on the pinned `ptr::copy` contract, including its
+    overlapping case, on `drop_in_place`, and on the `vals__of_u8s__take`,
+    `take_append` and `drop_append` rules.
 
 ## Checking the receiver lifetime
 

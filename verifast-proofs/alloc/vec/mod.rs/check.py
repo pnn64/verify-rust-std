@@ -51,6 +51,9 @@ PORTED = (
     ("Vec", "from_parts_in", False),
     ("Vec", "set_len", False),
     ("Vec", "truncate", True),
+    ("Vec", "swap_remove", True),
+    ("Vec", "try_remove", True),
+    ("Vec", "remove", True),
     ("RawVec", "from_raw_parts_in", False),
     ("RawVec", "from_nonnull_in", False),
     ("RawVecInner", "from_raw_parts_in", False),
@@ -62,6 +65,14 @@ GHOST = re.compile(r"//@[^\n]*|/\*@.*?@\*/", re.S)
 # The ported Global constructors need this trusted fact about the crate's
 # own Global allocator. It mirrors the pinned std specification.
 AXIOM = "/*@\n// Global allocator axiom."
+# Nested panic helpers. Under -skip_specless_fns VeriFast 26.10 drops every
+# function without a contract, and it reads any annotation inside a function
+# body as a ghost command. A nested `fn assert_failed(..) -> !` can therefore be
+# neither specified nor called. Each method listed here cuts its out-of-bounds
+# path right before that call. The helper is safe code that returns `!`, and
+# with panic=abort the panic cannot unwind into the caller.
+NESTED_PANIC = ("swap_remove", "remove")
+PANIC_CUT = "assume(false); // Nested panic helper, see NESTED_PANIC in check.py."
 
 
 def require(condition, message):
@@ -213,7 +224,13 @@ def audit_assumptions(tree, *, allow_bound=False, ported=False):
         block = code[code.index(AXIOM):code.index("@*/", code.index(AXIOM))]
         require(block.count("assume(false);") == 1 and block.count("\nlem ") == 1, "Review the Global axiom")
         expected.insert(0, (f"{tree}/vec/mod.rs", "assume(false);"))
-    require(assumptions == expected, f"Review assumptions: {assumptions}")
+        site = r"\n( +)//@ " + re.escape(PANIC_CUT) + r"\n\1assert_failed\(index, (?:len\);|self\.len\(\)\)) //~allow_dead_code\n"
+        for name in NESTED_PANIC:
+            body, = (m[0] for m in ported_methods(code, name))
+            require(len(re.findall(site, body)) == 1, "Review the nested panic cut in " + name)
+        require(code.count(PANIC_CUT) == len(NESTED_PANIC), "Review the nested panic cuts")
+        expected += [(f"{tree}/vec/mod.rs", PANIC_CUT)] * len(NESTED_PANIC)
+    require(sorted(assumptions) == sorted(expected), f"Review assumptions: {assumptions}")
     if allow_bound:
         code = (Path(tree) / "vec/mod.rs").read_text()
         expected_site = nonzero_bound(BOUND) + "\n                    lend_slot('a, _t, self, aid, base, len);"
@@ -622,6 +639,22 @@ PORTED_CASES = (
      "No matching heap chunks", "array_at_lft<T>(_, strip_pointer_metadata(s)"),
     ("truncate", "truncate_length", "            self.len = len;\n", "",
      "Cannot prove condition", "close Vec(t, self2, alloc_id, ptr, capacity, len)"),
+    ("swap_remove", "swap_remove_bound", "if index >= len {", "if index > len {",
+     "No matching heap chunks", "points_to_at_lft<T>(_, ptr_add_(ptr, index, T_typeid), _)"),
+    ("swap_remove", "swap_remove_count", "base_ptr.add(index), 1)", "base_ptr.add(index), 2)",
+     "No matching heap chunks", "array_<u8>(ptr_add_(base_ptr, index, T_typeid), (2 * sizeof(T_typeid)), _)"),
+    ("swap_remove", "swap_remove_length", "self.set_len(len - 1);", "self.set_len(len);",
+     "No matching heap chunks", "vec::Vec<T, A>(t, self1, alloc_id, ptr, capacity, (length0 - 1))"),
+    ("try_remove", "try_remove_bound", "if index >= len {", "if index > len {",
+     "No matching heap chunks", "array_at_lft<T>(get_std::alloc::alloc_id_t_lft(alloc_id), ptr_add_(base, index, T_typeid), (len - index), _)"),
+    ("try_remove", "try_remove_count", "ptr, len - index - 1);", "ptr, len - index);",
+     "No matching heap chunks", "((len - index) * sizeof(T_typeid)), _)"),
+    ("try_remove", "try_remove_source", "ptr::copy(ptr.add(1), ptr,", "ptr::copy(ptr, ptr.add(1),",
+     "Cannot prove condition", "T_typeid), 1, T_typeid) = ptr_add_(ptr_add_("),
+    ("try_remove", "try_remove_length", "self.set_len(len - 1);", "self.set_len(len);",
+     "No matching heap chunks", "vec::Vec<T, A>(t, self1, alloc_id, base, capacity, (length0 - 1))"),
+    ("remove", "remove_wrong_index", "self.try_remove(index)", "self.try_remove(0)",
+     "No matching heap chunks", "array_at_lft<T>(get_std::alloc::alloc_id_t_lft(alloc_id), ptr_add_(base, 0, T_typeid), (length0 - 0), _)"),
 )
 
 

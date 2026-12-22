@@ -2801,7 +2801,74 @@ impl<T, A: Allocator> Vec<T, A> {
     /// ```
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
-    pub fn swap_remove(&mut self, index: usize) -> T {
+    pub fn swap_remove(&mut self, index: usize) -> T
+    /*@
+    req *self |-> ?self0 &*& Vec(?t, self0, ?alloc_id, ?ptr, ?capacity, ?length) &*& t == currentThread &*&
+        if index >= length {
+            ens false
+        } else {
+            points_to_at_lft(alloc_id.lft, ptr + index, ?v) &*&
+            if index == length - 1 {
+                ens *self |-> ?self1 &*& Vec(t, self1, alloc_id, ptr, capacity, length - 1) &*&
+                    points_to_at_lft(alloc_id.lft, ptr + index, v) &*&
+                    result == v
+            } else {
+                [?f]array_at_lft_(alloc_id.lft, (ptr + length - 1) as *u8, std::mem::size_of::<T>(), ?bs) &*&
+                ens *self |-> ?self1 &*& Vec(t, self1, alloc_id, ptr, capacity, length - 1) &*&
+                    array_at_lft_(alloc_id.lft, (ptr + index) as *u8, std::mem::size_of::<T>(), bs) &*&
+                    [f]array_at_lft_(alloc_id.lft, (ptr + length - 1) as *u8, std::mem::size_of::<T>(), bs) &*&
+                    result == v
+            }
+        };
+    @*/
+    //@ ens true;
+    /*@
+    safety_proof {
+        open <Vec<T, A>>.own(_t, ?self0);
+        assert Vec(_t, self0, ?alloc_id, ?ptr, ?capacity, ?length);
+        assert array_at_lft(_, ptr, length, ?vs);
+        if index < length {
+            array_at_lft_split(ptr, index);
+            foreach_split(vs, own(_t), index);
+            open array_at_lft(_, ptr + index, _, _);
+            open foreach(drop(index, vs), own(_t));
+            points_to_at_lft_inv(ptr + index);
+            if index < length - 1 {
+                array_at_lft_split(ptr + index + 1, length - 1 - (index + 1));
+                foreach_split(tail(drop(index, vs)), own(_t), length - 1 - (index + 1));
+                open array_at_lft(_, ptr + length - 1, _, _);
+                open array_at_lft(_, ptr + length, _, _);
+                open foreach(drop(length - 1 - (index + 1), tail(drop(index, vs))), own(_t));
+                open foreach(tail(drop(length - 1 - (index + 1), tail(drop(index, vs)))), own(_t));
+                open points_to_at_lft(_, ptr + length - 1, _);
+                to_u8s__at_lft(ptr + length - 1);
+            } else {
+                open array_at_lft(_, ptr + index + 1, _, _);
+                open foreach(tail(drop(index, vs)), own(_t));
+            }
+        }
+        let result = call();
+        assert Vec(_, ?self1, _, _, _, _);
+        if index < length {
+            let vl = head(drop(length - 1 - index, drop(index, vs)));
+            if index < length - 1 {
+                from_u8s__at_lft(ptr + index);
+
+                close points_to_at_lft(alloc_id.lft, ptr + index, vl);
+                close array_at_lft(alloc_id.lft, ptr + index, length - 1 - index, cons(vl, take(length - 1 - (index + 1), tail(drop(index, vs)))));
+                close foreach(cons(vl, take(length - 1 - (index + 1), tail(drop(index, vs)))), own(_t));
+                array_at_lft_join(ptr);
+                foreach_append(take(index, vs), cons(vl, take(length - 1 - (index + 1), tail(drop(index, vs)))));
+
+                from_u8s__at_lft(ptr + length - 1);
+                close array_at_lft_(alloc_id.lft, ptr + length - 1, capacity - (length - 1), _);
+            }
+            open own::<T>(_t)(result);
+        }
+        close <Vec<T, A>>.own(_t, self1);
+    }
+    @*/
+    {
         #[cold]
         #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
         #[optimize(size)]
@@ -2809,18 +2876,56 @@ impl<T, A: Allocator> Vec<T, A> {
             panic!("swap_remove index (is {index}) should be < len (is {len})");
         }
 
+        //@ Vec_inv();
+        //@ open Vec(t, self0, alloc_id, ptr, capacity, length);
+        //@ open raw_vec::RawVec(t, self0.buf, alloc_id, ptr, capacity);
+        //@ open raw_vec::RawVecInner(t, self0.buf.inner, _, _, _, _);
+        //@ close raw_vec::RawVecInner(t, self0.buf.inner, Layout::new::<T>(), alloc_id, ptr as *u8, capacity);
+        //@ close raw_vec::RawVec(t, self0.buf, alloc_id, ptr, capacity);
+        //@ close Vec(t, self0, alloc_id, ptr, capacity, length);
+        //@ let self_ref = precreate_ref(self);
+        //@ init_ref_readonly(self_ref, 1/2);
         let len = self.len();
+        //@ end_ref_readonly(self_ref);
         if index >= len {
-            assert_failed(index, len);
+            //@ assume(false); // Nested panic helper, see NESTED_PANIC in check.py.
+            assert_failed(index, len); //~allow_dead_code
         }
         // ignore-tidy-undocumented-unsafe
         unsafe {
             // We replace self[index] with the last element. Note that if the
             // bounds check above succeeds there must be a last element (which
             // can be self[index] itself).
+            //@ lifetime_inclusion_trans(func_lft, lft_of_type::<A>(), alloc_id.lft);
+            //@ let q = lifetime_token_trade(func_lft, 1/2, alloc_id.lft);
+            //@ open_points_to_at_lft(ptr + index, q/2);
+            //@ points_to_limits(ptr + index);
+            //@ let self_ref2 = precreate_ref(self);
+            //@ init_ref_readonly(self_ref2, 1/2);
             let value = ptr::read(self.as_ptr().add(index));
+            //@ end_ref_readonly(self_ref2);
             let base_ptr = self.as_mut_ptr();
+            //@ to_u8s_(ptr + index);
+            /*@
+            if index == len - 1 {
+                close exists::<option<isize>>(some(0));
+            } else {
+                open_array_at_lft_((ptr + len - 1) as *u8, q/2);
+                close exists::<option<isize>>(none);
+            }
+            @*/
             ptr::copy(base_ptr.add(len - 1), base_ptr.add(index), 1);
+            /*@
+            if index == len - 1 {
+                from_u8s_(ptr + index);
+                close_points_to_at_lft(ptr + index);
+            } else {
+                close_points_to_at_lft_token_to_close_u8s_at_lft_token(ptr + index);
+                close_array_at_lft_((ptr + index) as *u8);
+                close_array_at_lft_((ptr + len - 1) as *u8);
+            }
+            @*/
+            //@ lifetime_token_trade_back(q, alloc_id.lft);
             self.set_len(len - 1);
             value
         }
@@ -2947,7 +3052,40 @@ impl<T, A: Allocator> Vec<T, A> {
     #[stable(feature = "rust1", since = "1.0.0")]
     #[track_caller]
     #[rustc_confusables("delete", "take")]
-    pub fn remove(&mut self, index: usize) -> T {
+    pub fn remove(&mut self, index: usize) -> T
+    /*@
+    req *self |-> ?self0 &*& Vec(?t, self0, ?alloc_id, ?base, ?capacity, ?length) &*& t == currentThread &*&
+        if index >= length {
+            ens false
+        } else {
+            array_at_lft(alloc_id.lft, base + index, length - index, ?vs) &*&
+            ens *self |-> ?self1 &*& Vec(t, self1, alloc_id, base, capacity, length - 1) &*&
+                array_at_lft(alloc_id.lft, base + index, length - index - 1, tail(vs)) &*&
+                array_at_lft_(alloc_id.lft, base + (length - 1), 1, _) &*&
+                result == head(vs)
+        };
+    @*/
+    //@ ens true;
+    /*@
+    safety_proof {
+        open <Vec<T, A>>.own(_t, ?self0);
+        assert Vec(_t, self0, ?alloc_id, ?ptr, ?capacity, ?length);
+        assert array_at_lft(_, ptr, length, ?vs);
+        if index < length {
+            array_at_lft_split(ptr, index);
+            foreach_split(vs, own(_t), index);
+        }
+        let result = call();
+        assert Vec(_, ?self1, _, _, _, _);
+        open foreach(drop(index, vs), own(_t));
+        array_at_lft_join(ptr);
+        foreach_append(take(index, vs), tail(drop(index, vs)));
+        array_at_lft__join(ptr + (length - 1));
+        open own::<T>(_t)(head(drop(index, vs)));
+        close <Vec<T, A>>.own(_t, self1);
+    }
+    @*/
+    {
         #[cold]
         #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
         #[track_caller]
@@ -2958,7 +3096,10 @@ impl<T, A: Allocator> Vec<T, A> {
 
         match self.try_remove(index) {
             Some(elem) => elem,
-            None => assert_failed(index, self.len()),
+            None => {
+                //@ assume(false); // Nested panic helper, see NESTED_PANIC in check.py.
+                assert_failed(index, self.len()) //~allow_dead_code
+            }
         }
     }
 
@@ -2982,8 +3123,54 @@ impl<T, A: Allocator> Vec<T, A> {
     /// ```
     #[stable(feature = "vec_try_remove", since = "1.101.0")]
     #[rustc_confusables("delete", "take", "remove")]
-    pub fn try_remove(&mut self, index: usize) -> Option<T> {
+    pub fn try_remove(&mut self, index: usize) -> Option<T>
+    /*@
+    req *self |-> ?self0 &*& Vec(?t, self0, ?alloc_id, ?base, ?capacity, ?length) &*& t == currentThread &*&
+        if index >= length {
+            ens *self |-> self0 &*& Vec(t, self0, alloc_id, base, capacity, length) &*& result == Option::None
+        } else {
+            array_at_lft(alloc_id.lft, base + index, length - index, ?vs) &*&
+            ens *self |-> ?self1 &*& Vec(t, self1, alloc_id, base, capacity, length - 1) &*&
+                array_at_lft(alloc_id.lft, base + index, length - index - 1, tail(vs)) &*&
+                array_at_lft_(alloc_id.lft, base + (length - 1), 1, _) &*&
+                result == Option::Some(head(vs))
+        };
+    @*/
+    //@ ens true;
+    /*@
+    safety_proof {
+        open <Vec<T, A>>.own(_t, ?self0);
+        assert Vec(_t, self0, ?alloc_id, ?ptr, ?capacity, ?length);
+        assert array_at_lft(_, ptr, length, ?vs);
+        if index < length {
+            array_at_lft_split(ptr, index);
+            foreach_split(vs, own(_t), index);
+        }
+        let result = call();
+        assert Vec(_, ?self1, _, _, _, _);
+        if index < length {
+            open foreach(drop(index, vs), own(_t));
+            array_at_lft_join(ptr);
+            foreach_append(take(index, vs), tail(drop(index, vs)));
+            array_at_lft__join(ptr + (length - 1));
+            open own::<T>(_t)(head(drop(index, vs)));
+        }
+        close <Vec<T, A>>.own(_t, self1);
+        close <std::option::Option<T>>.own(_t, result);
+    }
+    @*/
+    {
+        //@ Vec_inv();
+        //@ open Vec(t, self0, alloc_id, base, capacity, length);
+        //@ open raw_vec::RawVec(t, self0.buf, alloc_id, base, capacity);
+        //@ open raw_vec::RawVecInner(t, self0.buf.inner, _, _, _, _);
+        //@ close raw_vec::RawVecInner(t, self0.buf.inner, Layout::new::<T>(), alloc_id, base as *u8, capacity);
+        //@ close raw_vec::RawVec(t, self0.buf, alloc_id, base, capacity);
+        //@ close Vec(t, self0, alloc_id, base, capacity, length);
+        //@ let self_ref = precreate_ref(self);
+        //@ init_ref_readonly(self_ref, 1/2);
         let len = self.len();
+        //@ end_ref_readonly(self_ref);
         if index >= len {
             return None;
         }
@@ -2992,14 +3179,63 @@ impl<T, A: Allocator> Vec<T, A> {
         // ignore-tidy-undocumented-unsafe
         unsafe {
             {
+                //@ let hole = base + index;
+                //@ let count = len - index - 1;
+                //@ let size = std::mem::size_of::<T>();
+                //@ lifetime_inclusion_trans(func_lft, lft_of_type::<A>(), alloc_id.lft);
+                //@ let q = lifetime_token_trade(func_lft, 1/2, alloc_id.lft);
+                //@ open array_at_lft(alloc_id.lft, hole, len - index, _);
+                //@ assert points_to_at_lft(_, hole, ?v0) &*& array_at_lft(_, hole + 1, count, ?rest);
+                //@ open_points_to_at_lft(hole, q);
+                //@ points_to_limits(hole);
                 // the place we are taking from.
                 let ptr = self.as_mut_ptr().add(index);
                 // copy it out, unsafely having a copy of the value on
                 // the stack and in the vector at the same time.
                 ret = ptr::read(ptr);
+                //@ close_points_to_at_lft(hole);
+                //@ open points_to_at_lft(alloc_id.lft, hole, v0);
+                //@ to_u8s__at_lft(hole);
+                //@ assert array_at_lft_(_, hole as *u8, size, ?first);
+                //@ array_at_lft_to_array_at_lft_(hole + 1);
+                //@ array_at_lft__to_u8s_at_lft_(hole + 1, count);
+                //@ assert array_at_lft_(_, (hole + 1) as *u8, count * size, ?moved);
+                //@ array_at_lft__join(hole as *u8);
+                //@ open_array_at_lft_(hole as *u8, q);
+                //@ array__split(hole as *u8, size);
+                //@ drop_append(size, first, moved);
+                /*@
+                if count == 0 {
+                    array__split(hole as *u8, 0);
+                    close exists::<option<isize>>(none);
+                } else {
+                    close exists::<option<isize>>(some(-1));
+                }
+                @*/
 
                 // Shift everything down to fill in that spot.
                 ptr::copy(ptr.add(1), ptr, len - index - 1);
+                /*@
+                if count == 0 {
+                    array__join(hole as *u8);
+                }
+                @*/
+                //@ array__join(hole as *u8);
+                //@ close_array_at_lft_(hole as *u8);
+                //@ assert array_at_lft_(_, hole as *u8, _, ?shifted);
+                //@ u8s_at_lft__to_array_at_lft_(hole, count + 1);
+                /*@
+                if count == 0 {
+                    match rest { nil => {} cons(r0, rs) => {} }
+                    close array_at_lft::<T>(alloc_id.lft, hole, 0, nil);
+                } else {
+                    vals__of_u8s__take::<T>(count, shifted, count + 1);
+                    take_append(count * size, moved, drop(count * size - size, moved));
+                    array_at_lft__split(hole, count);
+                    array_at_lft__to_array_at_lft(hole, rest);
+                }
+                @*/
+                //@ lifetime_token_trade_back(q, alloc_id.lft);
             }
             self.set_len(len - 1);
         }

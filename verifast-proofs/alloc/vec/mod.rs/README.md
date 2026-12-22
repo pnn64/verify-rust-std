@@ -2,7 +2,8 @@
 
 This is a partial solution to [Challenge 23](../../../../doc/src/challenges/0023-vec-pt1.md).
 VeriFast checks both generic method bodies and all nine accessors with abort
-and unwind enabled in separate runs. The main suite checks the receiver in four ways.
+and unwind enabled in separate runs. The abort run also checks seven
+[further targets](#further-targets-under-abort). The main suite checks the receiver in four ways.
 
 * On the original covariant declarations, VeriFast checks the functional
   contracts and three safe methods of a [borrowed view](#exclusive-borrow-checks)
@@ -173,7 +174,8 @@ contracts, refresh the snapshots and rerun verification.
    and [clients](clients.rs) with `panic=abort`. Require body execution, returns
    and prototype implementation checks for both methods and all nine dependencies.
    Check client body execution and reject inconsistency diagnostics. The input
-   annotations allow only the specific lifetime assumption below. The driver
+   annotations allow only the specific lifetime assumption below, plus the
+   allocator axiom and two panic cuts of the [further targets](#further-targets-under-abort). The driver
    checks its exact position inside the successful nonzero-size branch
    after the separate proof for static storage.
 3. Independently check the same functional contracts on the original covariant
@@ -201,7 +203,8 @@ contracts, refresh the snapshots and rerun verification.
    annotated code. Use the plain production types, the same invariant marker on
    both sides, and the covariant types with the private copies below. Require
    every relevant function name and inlining of the constant in each log.
-6. Reject all nine implementation mutants at the intended proof obligations.
+6. Reject all nine implementation mutants at the intended proof obligations,
+   and the fourteen mutants of the further targets.
    Also reject missing unwind cleanup in both methods, assuming an unchanged slot
    after the loan, and a strict slice length bound. Two additional checks try
    to reclaim the vector while the element loan is open. Reject missing
@@ -237,6 +240,68 @@ The accessors bind intermediate results. `RawVecInner::ptr` makes the shared
 reborrow explicit through a raw pointer, using the existing RawVec proof pattern.
 A private constant function isolates `T::MAX_SLICE_LEN`. The refinement checker
 inlines it and checks all these changes.
+
+## Further targets under abort
+
+The abort run of the fixed-parameter proof checks the following targets.
+Their proofs are adapted from the release's
+[Vec example](https://github.com/verifast/verifast/tree/26.10/tests/rust/safe_abstraction/vec/verified).
+
+| Target | Functions with contracts | Kind |
+| --- | --- | --- |
+| `from_raw_parts` | `Vec::from_raw_parts`, `Vec::from_raw_parts_in`, `RawVec::from_raw_parts_in`, `RawVecInner::from_raw_parts_in`, `new_cap` | unsafe |
+| `from_nonnull` | `Vec::from_parts` | unsafe |
+| `from_nonnull_in` | `Vec::from_parts_in`, `RawVec::from_nonnull_in`, `RawVecInner::from_nonnull_in` | unsafe |
+| `set_len` | `Vec::set_len` | unsafe |
+| `truncate` | `Vec::truncate` | safe |
+| `swap_remove` | `Vec::swap_remove` | safe |
+| `remove` | `Vec::remove`, `Vec::try_remove` | safe |
+
+The current library names `from_nonnull` and `from_nonnull_in` `from_parts`
+and `from_parts_in`. Each unsafe contract states what the caller supplies:
+an allocator, an allocation block of the right layout, or `new_len <= capacity`.
+Each safe method has a `safety_proof` from `<Vec<T, A>>.own`. `truncate`
+drops the removed suffix with `drop_in_place`. `swap_remove` and `try_remove`
+copy bytes with `ptr::copy`. `try_remove` shifts the tail down with one
+overlapping copy. It then converts the bytes back to the original values
+with the pinned `vals__of_u8s_` rules. Removing the last element copies
+nothing. For a zero count the pinned overlapping contract describes
+`size_of::<T>()` bytes with an empty byte list, so the proof uses the
+non-overlapping case there.
+
+The other configurations stage the same sources with these annotations
+blanked, so `-skip_specless_fns` skips the methods there. Blanking keeps
+every line in place because rustc names impls by their source position.
+Unwind checking of these targets is future work.
+
+Two kinds of trusted step appear only here. The driver audits both.
+
+* **Global allocator.** This crate defines its own `Global`.
+  `produce_Allocator_Global` restates the pinned std fact for it with an
+  `assume(false)` body. Only `from_raw_parts` and `from_parts` call it.
+* **Nested panic helpers.** `swap_remove` and `remove` call a nested
+  `fn assert_failed(..) -> !`. Under `-skip_specless_fns` VeriFast 26.10 drops
+  every function without a contract. It reads an annotation inside a
+  function body as a ghost command. The nested helper can therefore be
+  neither specified nor called. Each method cuts its out-of-bounds path
+  with `assume(false)` right before the call. The helper is safe code that
+  returns `!`, and with `panic=abort` its panic cannot come back to the
+  caller. `try_remove`, which does the work for `remove`, has no cut.
+
+Fourteen mutants check the new contracts. Further targets meet these blockers.
+
+* `RawVecInner::reserve` calls a nested `do_reserve_and_handle` that returns
+  normally, so no sound cut exists. This blocks `append`, `append_elements`,
+  `extend_with`, `extend_from_within`, `spec_extend_from_within`,
+  `extend_trusted` and `extend_desugared`.
+* `push` and `insert` call `push_mut` and `insert_mut`, which return
+  `&mut T`. They need the growth path through `grow_one` and the slot
+  loan of `push_within_capacity`.
+* `into_boxed_slice` needs contracts for `Box`. The release's proof uses
+  four `assume(false)` lemmas and an `assume_correct` for them.
+* `into_raw_parts_with_alloc`, `deref` and the slice accessors return
+  references. Their safety proofs need allocator and element shares
+  inside the Vec share predicate.
 
 ## Covariant body checks
 
@@ -1248,7 +1313,8 @@ recovers the whole ordinary vector and the fraction after the
 reference expires. The [report](REPORT.md#recovering-a-hidden-storage-fraction)
 explains why this still requires a link between the loan and the lender.
 
-**Lifetime.** The sole local ghost assumption is
+**Lifetime.** Apart from the [further targets](#further-targets-under-abort),
+the sole local ghost assumption is
 `assume(lifetime_inclusion('a, lft_of_type::<A>()));` on successful push
 when `size_of::<T>() != 0` and the allocation does not cover `'static`
 in the ordinary fixed-parameter harness. Rust infers `A: 'a` from
